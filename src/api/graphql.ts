@@ -8,6 +8,8 @@ import {
   type DocumentNode,
   type OperationDefinitionNode,
   type FragmentDefinitionNode,
+  type FieldNode,
+  type ValidationContext,
 } from 'graphql'
 import { hasScope, extractBearer, lookupApiKey } from './auth'
 import { randomUUID } from 'node:crypto'
@@ -40,6 +42,7 @@ import { findPair as resolveWatchedPair } from './pairLookup'
 import { getDepth, getImpact } from '../pricing/depth'
 import { computeBook, parseBookQuery, BookInputError } from '../routes/book'
 import { formatPrice, formatVolume } from '../pricing/precision'
+import type { WatchedPair } from '../types'
 
 const WINDOW_SECONDS: Record<string, number> = {
   ...HISTORY_INTERVAL_SECONDS,
@@ -147,7 +150,7 @@ export const schema = `
     vwap5m: Float!
     vwap1h: Float!
     vwap24h: Float!
-    priceChange24h: Float!
+    priceChange24h: Float
     lastUpdated: String!
     sources: Int!
     confidence: String!
@@ -523,6 +526,11 @@ export const schema = `
     The time range is inclusive at both ends: a bucket is included if bucket >= from and bucket <= to.
     Because both endpoints are inclusive, querying adjacent windows (e.g. [t0, t1] and [t1, t2]) will
     return the boundary bucket at t1 in both results.
+
+    window must be one of 1m, 5m, 1h, 24h. limit must be at least 1 and is capped at 1000.
+    The network argument (testnet or mainnet) defaults to the active network; only that
+    network's buckets are returned. An unknown pair fails with PAIR_NOT_FOUND, and a bad
+    window, limit or network fails with INVALID_INPUT.
     """
     getPriceHistory(
       assetA: String!
@@ -531,6 +539,7 @@ export const schema = `
       limit: Int
       from: String
       to: String
+      network: String
     ): [PriceBucket]
     listPairs: [String]! @deprecated(reason: "Use 'pairs' instead")
     pairs: [Pair!]!
@@ -626,10 +635,17 @@ export const schema = `
     Streams a PriceUpdate every time an ingester records a new price for the
     given pair.
 
-    The network argument narrows the stream to one chain. It is optional, and
-    omitting it delivers every enabled network — the right default only if you
-    read the network field on each message, since a dual-network deployment
-    otherwise interleaves two chains prices on one stream.
+    The pair must name a pair watched on the requested network. Either asset
+    order is accepted and is normalised to the stored pair key. A pair that
+    is not watched fails the subscription with PAIR_NOT_FOUND instead of
+    waiting forever for data that can never arrive.
+
+    The network argument narrows the stream to one chain. It must be
+    "testnet" or "mainnet"; any other value fails the subscription with
+    INVALID_INPUT. It is optional, and omitting it delivers every enabled
+    network — the right default only if you read the network field on each
+    message, since a dual-network deployment otherwise interleaves two
+    chains prices on one stream.
     """
     priceUpdated(pair: String!, network: String): PriceUpdate!
   }
@@ -645,19 +661,114 @@ function priceTopic(pair: string, network: string): string {
   return `${PRICE_TOPIC}/${pair}/${network}`
 }
 
-function makePairKey(a: string, b: string): string {
-  return [a, b].sort().join('/')
+export interface GraphQLUiOptions {
+  environment?: string
+  graphiqlEnabled?: boolean
+  introspectionEnabled?: boolean
 }
 
-function findPair(assetA: string, assetB: string) {
+const NoIntrospectionFieldsRule = (context: ValidationContext) => ({
+  Field(node: FieldNode) {
+    if (node.name.value === '__schema' || node.name.value === '__type') {
+      context.reportError(new GraphQLError('GraphQL introspection is disabled', { nodes: node }))
+    }
+  },
+})
+
+/**
+ * GraphiQL is an interactive console, so production defaults it off. Schema
+ * introspection is controlled independently: it remains on by default because
+ * this is a public read API and clients need schema discovery, but operators
+ * can disable it for production deployments that require a private schema.
+ */
+export function resolveGraphQLUiOptions(
+  env: NodeJS.ProcessEnv = process.env,
+  overrides: GraphQLUiOptions = {},
+): Required<GraphQLUiOptions> {
+  const isProduction = (overrides.environment ?? env.NODE_ENV) === 'production'
+  const parseBoolean = (value: string | undefined, fallback: boolean) =>
+    value === undefined || value.trim() === '' ? fallback : value.toLowerCase() === 'true'
+
+  return {
+    environment: overrides.environment ?? env.NODE_ENV ?? 'development',
+    graphiqlEnabled: overrides.graphiqlEnabled ?? parseBoolean(env.GRAPHIQL_ENABLED, !isProduction),
+    introspectionEnabled: overrides.introspectionEnabled ?? parseBoolean(env.GRAPHQL_INTROSPECTION_ENABLED, true),
+  }
+}
+
+function findPair(assetA: string, assetB: string, pairs: readonly WatchedPair[] = config.pairs) {
   const normalize = (a: string) => a.toLowerCase() === 'native' ? 'XLM' : a.split(':')[0].toUpperCase()
   const cA = normalize(assetA)
   const cB = normalize(assetB)
-  return config.pairs.find(p => {
+  return pairs.find(p => {
     const pA = p.assetA.code.toUpperCase()
     const pB = p.assetB.code.toUpperCase()
     return (cA === pA && cB === pB) || (cA === pB && cB === pA)
   })
+}
+
+/**
+ * Watched pairs for one network. The active network resolves against the
+ * runtime pairs registry — the same list the `pairs` query serves — so a
+ * pair registered at runtime (registerPair / persistPair) is subscribable
+ * even though it never appears in the static config. Other networks use
+ * their declared config block, so a runtime pair on this process's network
+ * never leaks into another network's subscriptions. Mirrors pairsFor() in
+ * src/mcp/lensDataQueries.ts. The fallback to `config.pairs` keeps the
+ * resolver working for callers that only carry the active network's list.
+ */
+function watchedPairsFor(network: NetworkName) {
+  if (network === activeNetwork) return getActivePairs(network)
+  if (typeof getNetworkConfig === 'function') {
+    const pairs = getNetworkConfig(network)?.pairs
+    if (Array.isArray(pairs)) return pairs
+  }
+  return config.pairs ?? []
+}
+
+interface PairSideQuery {
+  code: string
+  issuer: string | null
+}
+
+/** Parse one side of a "CODE[:ISSUER]" pair string, the way REST parses pair assets. */
+function parsePairSide(raw: string): PairSideQuery | null {
+  const trimmed = raw.trim()
+  if (!trimmed) return null
+  if (trimmed.toLowerCase() === 'native') return { code: 'XLM', issuer: null }
+  const [codeRaw, issuerRaw] = trimmed.split(':')
+  const code = (codeRaw ?? '').toUpperCase()
+  if (!code) return null
+  return { code, issuer: issuerRaw ? issuerRaw : null }
+}
+
+function pairSideMatches(
+  query: PairSideQuery,
+  side: { code: string; issuer?: string | null },
+): boolean {
+  if (query.code !== side.code.toUpperCase()) return false
+  // Only enforce the issuer when both sides name one; XLM has none, and a
+  // caller passing a bare code is not asserting which issuer they meant.
+  if (!query.issuer || !side.issuer) return true
+  return query.issuer === side.issuer
+}
+
+/**
+ * Resolve a subscriber-supplied pair string to the stored pair key watched
+ * on `network`, accepting either asset order and any code casing. Returns
+ * null when the pair is malformed or not watched on that network.
+ */
+function resolveWatchedPairKey(pair: string, network: NetworkName): string | null {
+  const parts = pair.split('/')
+  if (parts.length !== 2) return null
+  const queryA = parsePairSide(parts[0])
+  const queryB = parsePairSide(parts[1])
+  if (!queryA || !queryB) return null
+  const found = watchedPairsFor(network).find(p =>
+    (pairSideMatches(queryA, p.assetA) && pairSideMatches(queryB, p.assetB)) ||
+    (pairSideMatches(queryA, p.assetB) && pairSideMatches(queryB, p.assetA)),
+  )
+  return found ? found.pairKey : null
 }
 
 const oracleAdapters: OracleAdapter[] = [reflectorOracleAdapter]
@@ -850,15 +961,38 @@ export const resolvers = {
         limit = 100,
         from,
         to,
+        network,
       }: {
         assetA: string
         assetB: string
         window: string
-        limit?: number
+        limit?: number | null
         from?: string
         to?: string
+        network?: string | null
       }
     ) {
+      if (network != null && network !== 'testnet' && network !== 'mainnet') {
+        throw new ErrorWithProps('network must be one of: testnet, mainnet', {
+          code: 'INVALID_INPUT',
+          field: 'network',
+        })
+      }
+      const net = (network ?? activeNetwork) as NetworkName
+
+      const intervalSecs = WINDOW_SECONDS[window]
+      if (intervalSecs === undefined) {
+        throw new ErrorWithProps(
+          `window must be one of ${Object.keys(WINDOW_SECONDS).join(', ')}`,
+          { code: 'INVALID_INPUT', field: 'window' }
+        )
+      }
+
+      if (limit == null) limit = 100
+      if (limit < 1) {
+        throw new ErrorWithProps('limit must be at least 1', { code: 'INVALID_INPUT', field: 'limit' })
+      }
+
       let fromDate: Date | undefined
       let toDate: Date | undefined
 
@@ -880,8 +1014,6 @@ export const resolvers = {
         throw new ErrorWithProps('from must be before to', { code: 'INVALID_INPUT' })
       }
 
-      const intervalSecs = WINDOW_SECONDS[window] ?? HISTORY_INTERVAL_SECONDS[window] ?? 60
-
       if (fromDate || toDate) {
         const effectiveTo = toDate ?? new Date()
         const effectiveFrom = fromDate ?? new Date(effectiveTo.getTime() - 24 * 60 * 60 * 1000)
@@ -894,9 +1026,15 @@ export const resolvers = {
         }
       }
 
-      const pairKey = makePairKey(assetA, assetB)
-      const conditions: string[] = ['pair_key = $1', 'window = $2']
-      const params: any[] = [pairKey, window]
+      const pair = findPair(assetA, assetB, getNetworkConfig(net).pairs)
+      if (!pair) {
+        throw new ErrorWithProps(
+          `Pair ${assetA}/${assetB} is not tracked on ${net}`,
+          { code: 'PAIR_NOT_FOUND' },
+        )
+      }
+      const conditions: string[] = ['pair_key = $1', 'window = $2', 'network = $3']
+      const params: any[] = [pair.pairKey, window, net]
 
       if (fromDate) {
         params.push(fromDate)
@@ -937,11 +1075,11 @@ export const resolvers = {
     }),
 
     listPairs: withScope('read:prices', function () {
-      return getActivePairs().map(p => p.pairKey)
+      return getActivePairs(activeNetwork).map(p => p.pairKey)
     }),
 
     pairs: withScope('read:prices', async function () {
-      const activePairs = getActivePairs()
+      const activePairs = getActivePairs(activeNetwork)
       if (activePairs.length === 0) {
         return []
       }
@@ -1279,20 +1417,53 @@ export const resolvers = {
         { pair, network }: { pair: string; network?: string | null },
         { pubsub }: MercuriusContext,
       ): Promise<AsyncIterableIterator<{ priceUpdated: PricePublishedEvent }>> => {
+        // Validate the arguments before touching pub/sub or the gauge.
+        // Every other field that takes a network rejects a bad value; a
+        // subscription that silently accepted one (or an unwatched pair)
+        // left the client waiting forever for data that could never arrive.
+        const requestedNetwork = network == null ? '' : network.trim().toLowerCase()
+        if (requestedNetwork !== '' && requestedNetwork !== 'testnet' && requestedNetwork !== 'mainnet') {
+          throw new ErrorWithProps(
+            'network must be one of: testnet, mainnet',
+            { code: 'INVALID_INPUT', field: 'network' },
+          )
+        }
+        const targetNetworks: readonly NetworkName[] = requestedNetwork === ''
+          ? KNOWN_NETWORKS
+          : [requestedNetwork as NetworkName]
+
+        // Resolve the pair per network: the same assets can be watched
+        // under different keys (different issuers) on different chains, so
+        // each topic uses its own network's stored key.
+        const resolved: Array<{ network: NetworkName; pairKey: string }> = []
+        for (const target of targetNetworks) {
+          const pairKey = resolveWatchedPairKey(pair, target)
+          if (pairKey) resolved.push({ network: target, pairKey })
+        }
+        if (resolved.length === 0) {
+          throw new ErrorWithProps(
+            requestedNetwork === ''
+              ? `Pair ${pair} is not tracked on any network`
+              : `Pair ${pair} is not tracked on ${requestedNetwork}`,
+            { code: 'PAIR_NOT_FOUND' },
+          )
+        }
+        // The gauge is labelled only with a stored pair key, never with the
+        // raw client string, so its series are bounded by configuration.
+        const pairKey = resolved[0].pairKey
+
         // Mercurius's subscription queue is a Readable with a `close` list it
         // runs on disconnect/complete; our release callback rides there so
         // the gauge follows the real lifetime of the subscription, not the
         // resolver call.
-        const topics = network == null
-          ? KNOWN_NETWORKS.map(n => priceTopic(pair, n))
-          : [priceTopic(pair, network)]
+        const topics = resolved.map(({ network: n, pairKey: key }) => priceTopic(key, n))
         let released = false
         const release = () => {
           if (released) return
           released = true
-          active_subscriptions.dec({ pair })
+          active_subscriptions.dec({ pair: pairKey })
         }
-        active_subscriptions.inc({ pair })
+        active_subscriptions.inc({ pair: pairKey })
         // Mercurius's runtime SubscriptionContext.subscribe accepts a topic
         // *array*; its public type only shows the single-topic shape, and a
         // plain property call keeps its `this` correct.
@@ -1320,13 +1491,14 @@ export const resolvers = {
   },
 }
 
-export async function registerGraphQL(app: FastifyInstance) {
+export async function registerGraphQL(app: FastifyInstance, uiOptions: GraphQLUiOptions = {}) {
   const maxQueryDepth = getMaxGraphQLQueryDepth()
+  const { graphiqlEnabled, introspectionEnabled } = resolveGraphQLUiOptions(process.env, uiOptions)
 
   await app.register(mercurius, {
     schema,
     resolvers,
-    graphiql: true,
+    graphiql: graphiqlEnabled,
     // Mercurius 16.9.0 supplies the selected operation name to this callback.
     // Its built-in queryDepth option neither expands fragments nor distinguishes
     // an unselected operation in a multi-operation document. A callback cannot
