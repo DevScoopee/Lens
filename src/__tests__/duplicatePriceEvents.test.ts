@@ -36,8 +36,8 @@ const { fakeTable, mockQuery } = vi.hoisted(() => {
 
 vi.mock('pg', () => ({
   Pool: class FakePool {
-    query(...args: any[]) {
-      return mockQuery(...args)
+    query(sql: string, values?: unknown[]) {
+      return mockQuery(sql, values)
     }
     on() {
       return this
@@ -75,6 +75,8 @@ function point() {
     baseVolume: 0,
     counterVolume: 0,
     ledger: 1,
+    observedAt: new Date('2026-10-17T08:00:00.000Z'),
+    sourceTime: null,
     timestamp: new Date('2026-10-17T08:00:00.000Z'),
     eventId: 'replay-id',
   }

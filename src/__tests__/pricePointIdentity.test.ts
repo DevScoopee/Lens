@@ -84,8 +84,8 @@ vi.mock('pg', () => ({
   // only answers queries makes this file fail to import rather than fail a
   // test. A fake should look like the thing it replaces.
   Pool: class FakePool {
-    query(...args: any[]) {
-      return mockQuery(...args)
+    query(sql: string, values?: unknown[]) {
+      return mockQuery(sql, values)
     }
     on() {
       return this
@@ -122,7 +122,10 @@ function point(overrides: Record<string, any> = {}): PricePointWrite {
 
 /** Rebuild a batch as a retry would: fresh objects, identical field values. */
 function retransmit(batch: PricePointWrite[]) {
-  return batch.map(p => ({ ...p, timestamp: new Date(p.timestamp.getTime()) }))
+  return batch.map(p => ({
+    ...p,
+    timestamp: p.timestamp ? new Date(p.timestamp.getTime()) : undefined,
+  }))
 }
 
 beforeEach(() => {
