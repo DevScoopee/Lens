@@ -205,7 +205,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Convert asset price to fiat currency with NGN support (#290) */
+        /**
+         * Convert asset price to fiat currency with NGN support (#290)
+         * @description Converts the asset USD price to a supported fiat currency using a dated static reference rate table (overridable via FIAT_RATES_JSON). Exposes rateTimestamp, rateAgeSeconds, stale, supportedCurrencies, and fiatRatesAsOf so callers can inspect rate freshness. The USD leg is priced from a watched pair against a dollar stablecoin (USDC or USD), named in `pair`; an asset with no such pair returns 404 (`unknown_pair`) and a price-database failure returns 503 (`upstream_unavailable`) — no price is ever fabricated. A dollar stablecoin itself sits at the peg (source `stablecoin_peg`) with no observed price timestamp, so `priceAgeSeconds` is null for it.
+         */
         get: operations["getFiatPrice"];
         put?: never;
         post?: never;
@@ -520,7 +523,7 @@ export interface paths {
         };
         /**
          * Get venue price dispersion and outlier attribution for a pair
-         * @description Returns cross-venue price dispersion history and outlier attribution for a pair over time, including median, max absolute percentage deviation, spread in basis points, and outlying venue.
+         * @description Returns cross-venue price dispersion history and outlier attribution for a pair over time, including median, max absolute percentage deviation, spread in basis points, and outlying venue. The two assets are resolved against the pairs watched on the requested network (`native` means XLM, codes are case-insensitive, an issuer is honoured when given), and `pairKey` in the response is the watched pair's stored key, e.g. `USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN/XLM`. A pair that is not watched is a 404.
          */
         get: operations["getPairDispersion"];
         put?: never;
@@ -631,7 +634,7 @@ export interface paths {
         };
         /**
          * Get biggest gainers, biggest losers, and volume movers
-         * @description Returns the top gainers, losers, and volume movers for the specified lookback window, annotated with venue provenance, sample counts, and single-venue move labelling.
+         * @description Returns the top gainers, losers, and volume movers for the specified lookback window, annotated with venue provenance, sample counts, and single-venue move labelling. Each list is cut to `limit` entries. A pair with no volume in the earlier window reports `volumeChangePct: null` and `hasPreviousVolume: false` (never a fabricated 100), and sorts after pairs with a computable volume change, by current volume descending.
          */
         get: operations["getMovers"];
         put?: never;
@@ -737,7 +740,12 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Natural language search with ranking and quality evaluation for discoverable resources */
+        /**
+         * Natural language search with ranking and quality evaluation for discoverable resources
+         * @description Matches the catalogue in the database (one term at a time, against `serviceName`, `description`, `url`, and any tag equal to a term) and then ranks what it found: 70% text relevance, 30% metadata quality.
+         *     Ranking is bounded, and the bound is part of the contract. One request scores at most the newest 500 matching rows. When the query matches more than that, `truncated` is true, `totalMatched` still reports the full count, and `rankedCount` reports how many rows this search actually put in an order — so an older match is never silently dropped without saying so. Narrow the query (or filter by `network`/`type`) to rank a smaller set.
+         *     Paging walks the ranking, not the table: `cursor` is an opaque encoding of the last result's score and id, `nextCursor` is null on the last page, and a cursor that is malformed or does not name a position in this result is a 400. Following `nextCursor` reaches every ranked row exactly once.
+         */
         get: operations["searchDiscoveryResources"];
         put?: never;
         post?: never;
@@ -1212,7 +1220,8 @@ export interface components {
             vwap5m?: number | string;
             vwap1h?: number | string;
             vwap24h?: number | string;
-            priceChange24h?: number | string;
+            /** @description 24-hour percentage change vs a reference price observed 24 to 26 hours ago, or null when no price was observed in that range. */
+            priceChange24h?: (number | string) | null;
             /** Format: date-time */
             lastUpdated?: string;
             sources?: number;
@@ -1392,7 +1401,8 @@ export interface components {
             network: "testnet" | "mainnet";
             twap: number | string;
             windowMinutes: number;
-            sampleIntervalSeconds: number;
+            /** @description Requested fixed sampling interval in seconds, or null when using continuous event-time weighting. */
+            sampleIntervalSeconds: number | null;
             /** Format: date-time */
             startTime: string;
             /** Format: date-time */
@@ -1521,14 +1531,20 @@ export interface components {
             endTime: string;
             overall: {
                 tradeCoverageRatio: number | null;
-                volumeCoverageRatio?: number | null;
                 totalIndexedTrades: number;
                 totalNetworkTrades: number;
                 assetsTracked: number;
                 assetsWithActivity: number;
+                /** @description Number of assets omitted from overall totals because Horizon data was incomplete. */
+                excludedAssetCount: number;
+                /** @description Assets omitted from overall totals, with the Horizon failure reason. */
+                excludedAssets: {
+                    asset: string;
+                    reason: string;
+                }[];
                 /** @enum {string} */
                 status: "computed" | "unanswerable";
-                reason?: string | null;
+                reason: string | null;
                 venues: string[];
             };
             assets: {
@@ -1788,11 +1804,14 @@ export interface components {
             assetA: string;
             assetB: string;
             priceChangePct: number | null;
-            startPrice: number | null;
-            endPrice: number | null;
-            currentVolume: number;
-            previousVolume: number;
+            startPrice: (number | string) | null;
+            endPrice: (number | string) | null;
+            currentVolume: number | string;
+            previousVolume: number | string;
+            /** @description Null when the earlier window had no volume (see hasPreviousVolume); there is no honest percentage for growing from nothing. */
             volumeChangePct: number | null;
+            /** @description Whether the earlier window had any volume for this pair. False means volumeChangePct is null rather than a fabricated figure. */
+            hasPreviousVolume: boolean;
             venues: string[];
             isSingleVenue: boolean;
             sampleCount: number;
@@ -1906,9 +1925,53 @@ export interface components {
             offset: number;
             total: number;
         };
+        DiscoverySearchItem: {
+            /** @description Catalogue row id. Not a cursor — see the response's `nextCursor`. */
+            id: string;
+            /** @enum {string} */
+            type: "http" | "mcp";
+            network: string;
+            url: string;
+            serviceName?: string | null;
+            description?: string | null;
+            mimeType?: string | null;
+            tags: string[];
+            iconUrl?: string | null;
+            /** @description The seller this resource is paid to. */
+            payTo: string;
+            /** @description Composite ranking score, 70% relevance plus 30% quality, quantised to four decimals. This is the value the cursor carries. */
+            score: number;
+            /** @description Text relevance of the row to the query, 0 to 1. */
+            relevanceScore: number;
+            /** @description Metadata completeness of the row, 0 to 1. */
+            qualityScore: number;
+            /** @description Which fields matched which terms. */
+            matchReasons: string[];
+        };
+        DiscoverySearchResponse: {
+            query: string;
+            network: string;
+            /** @description Every row the database matched for this query, whether or not this request ranked it. Counted, not inferred from the page. */
+            totalMatched: number;
+            /** @description Rows this search scored and ordered; the cursor walk covers exactly these. */
+            rankedCount: number;
+            /** @description True when `totalMatched` exceeds the 500-row ranking bound, so the older matches are counted but not ranked. */
+            truncated: boolean;
+            limit: number;
+            /** @description Opaque position in the ranking to continue from. Null on the last page — including when that page is exactly `limit` rows long. */
+            nextCursor: string | null;
+            items: components["schemas"]["DiscoverySearchItem"][];
+        };
         WebhookCreatedResponse: {
             id: string;
             secret: string;
+            assetA: string;
+            assetB: string;
+            /** @enum {string} */
+            network: "testnet" | "mainnet";
+            threshold: number;
+            /** @enum {string} */
+            direction: "above" | "below";
         };
         UsageResponse: {
             keyId: string;
@@ -2011,6 +2074,9 @@ export interface components {
             currentPrice: number | null;
             currentDeviationBps: number | null;
             worstDeviationBps: number | null;
+            /** @enum {string} */
+            status: "on_peg" | "off_peg" | "no_reference" | "no_data" | "error";
+            reason: string | null;
             window: string;
             provenance: {
                 venues: string[];
@@ -2287,7 +2353,7 @@ export interface operations {
                 network?: components["parameters"]["NetworkQuery"];
                 /** @description Return historical time series of TVL when true */
                 history?: boolean;
-                /** @description Historical lookback window in hours (default 24) */
+                /** @description Historical lookback window in hours (default 24). When the server prunes old pool snapshots, the window is capped at that retention period; the response's `window` field reports the window actually used. */
                 window?: string;
             };
             header?: never;
@@ -2565,6 +2631,7 @@ export interface operations {
     getBestRoute: {
         parameters: {
             query?: {
+                /** @description Positive finite decimal trade size (e.g. `1000` or `250.5`). Trailing junk (`100abc`), non-finite values (`Infinity`, `1e999`), zero, and negatives are rejected with `400 invalid_parameter`. */
                 amount?: number;
                 /** @description Stellar network to answer for — `testnet` or `mainnet`. Defaults to this instance's configured `STELLAR_NETWORK`. An unrecognised value is rejected with 400. DB-backed reads are currently served from whichever network this instance indexes, even when another is requested. */
                 network?: components["parameters"]["NetworkQuery"];
@@ -2593,7 +2660,21 @@ export interface operations {
                     "application/json": components["schemas"]["RouteInfo"];
                 };
             };
+            /** @description Invalid amount parameter */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             402: components["responses"]["PaymentRequired"];
+            /** @description Pair not watched */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             429: components["responses"]["TooManyRequests"];
         };
     };
@@ -2618,7 +2699,41 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": Record<string, never>;
+                    "application/json": {
+                        asset: string;
+                        currency: string;
+                        priceInFiat: number;
+                        /** @description Price of one unit of the asset in USD, taken from the named dollar pair (`pair`) in the correct direction, or 1.0 for a dollar stablecoin at its peg. Never a hard-coded fallback. */
+                        baseUsdPrice: number;
+                        fiatPerUsd: number;
+                        /** @description The dollar-stablecoin pair the USD leg was priced from (e.g. XLM/USDC), or null when the asset is itself a dollar stablecoin. */
+                        pair: string | null;
+                        /**
+                         * Format: date-time
+                         * @description Timestamp of the newest price point used for the USD leg, or null for a dollar stablecoin at its peg (the peg is a convention, not an observation).
+                         */
+                        priceTimestamp: string | null;
+                        /** @description Age in seconds of the price used for the USD leg. */
+                        priceAgeSeconds: number | null;
+                        crossLegs: {
+                            from?: string;
+                            to?: string;
+                            rate?: number;
+                            source?: string;
+                            pair?: string | null;
+                            /** Format: date-time */
+                            asOf?: string;
+                        }[];
+                        supportedCurrencies: string[];
+                        /** Format: date-time */
+                        fiatRatesAsOf: string;
+                        /** @enum {string} */
+                        rateSource: "static_reference";
+                        /** Format: date-time */
+                        rateTimestamp: string;
+                        rateAgeSeconds: number;
+                        stale: boolean;
+                    };
                 };
             };
             /** @description Invalid parameters */
@@ -2628,7 +2743,21 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description No dollar price exists for the asset (code `unknown_pair`): Lens has no watched pair for it against a dollar stablecoin. No price is returned. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             429: components["responses"]["TooManyRequests"];
+            /** @description The price database failed (code `upstream_unavailable`). No price is returned. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     getPriceHistory: {
@@ -2671,8 +2800,15 @@ export interface operations {
                     };
                 };
             };
-            /** @description Invalid parameters */
+            /** @description Invalid window or limit parameter */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Asset pair is not watched on this network */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -2757,8 +2893,13 @@ export interface operations {
                 cursor?: components["parameters"]["CursorQuery"];
                 /** @description Page size. Out-of-range values are clamped into [1, 5000]. */
                 limit?: number;
+                /** @description Decimal formatting. Set to `string` for exact decimal strings. */
+                decimals?: "number" | "string";
             };
-            header?: never;
+            header?: {
+                /** @description Formatting for decimal quantities (prices, volumes, reserves). Set to `string` to serialize high-precision `Decimal(36,18)` quantities as exact strings, preventing IEEE-754 floating-point precision loss. Defaults to `number`. Can also be negotiated via `Accept: application/json; decimals=strings` or query parameter `?decimals=strings`. */
+                "X-Decimal-Format"?: components["parameters"]["DecimalFormatHeader"];
+            };
             path: {
                 /** @example XLM */
                 assetA: string;
@@ -2786,11 +2927,11 @@ export interface operations {
                         candles: {
                             /** Format: date-time */
                             time?: string;
-                            open?: number;
-                            high?: number;
-                            low?: number;
-                            close?: number;
-                            volume?: number;
+                            open?: number | string;
+                            high?: number | string;
+                            low?: number | string;
+                            close?: number | string;
+                            volume?: number | string;
                         }[];
                         nextCursor: string | null;
                         hasMore: boolean;
@@ -2828,8 +2969,13 @@ export interface operations {
                 limit?: number;
                 /** @description Stellar network to answer for — `testnet` or `mainnet`. Defaults to this instance's configured `STELLAR_NETWORK`. An unrecognised value is rejected with 400. DB-backed reads are currently served from whichever network this instance indexes, even when another is requested. */
                 network?: components["parameters"]["NetworkQuery"];
+                /** @description Decimal formatting. Set to `string` for exact decimal strings. */
+                decimals?: "number" | "string";
             };
-            header?: never;
+            header?: {
+                /** @description Formatting for decimal quantities (prices, volumes, reserves). Set to `string` to serialize high-precision `Decimal(36,18)` quantities as exact strings, preventing IEEE-754 floating-point precision loss. Defaults to `number`. Can also be negotiated via `Accept: application/json; decimals=strings` or query parameter `?decimals=strings`. */
+                "X-Decimal-Format"?: components["parameters"]["DecimalFormatHeader"];
+            };
             path?: never;
             cookie?: never;
         };
@@ -2862,8 +3008,8 @@ export interface operations {
                         points: {
                             /** Format: date-time */
                             ts?: string;
-                            price?: number;
-                            volume?: number;
+                            price?: number | string;
+                            volume?: number | string;
                         }[];
                         nextCursor: string | null;
                         hasMore: boolean;
@@ -2980,6 +3126,7 @@ export interface operations {
     getDepth: {
         parameters: {
             query?: {
+                /** @description Positive finite decimal trade size (e.g. `1000` or `250.5`). Trailing junk (`100abc`), non-finite values (`Infinity`, `1e999`), zero, and negatives are rejected with `400 invalid_parameter`. */
                 amount?: number;
                 /** @description Stellar network to answer for — `testnet` or `mainnet`. Defaults to this instance's configured `STELLAR_NETWORK`. An unrecognised value is rejected with 400. DB-backed reads are currently served from whichever network this instance indexes, even when another is requested. */
                 network?: components["parameters"]["NetworkQuery"];
@@ -3137,7 +3284,7 @@ export interface operations {
             query?: {
                 /** @description Lookback window in minutes. */
                 window?: number;
-                /** @description Sampling grid width in seconds. */
+                /** @description Optional fixed sampling grid width in seconds (omit for continuous event-time weighting). */
                 sampleInterval?: number;
                 method?: "iqr" | "modified_zscore";
                 /** @description Max age in seconds before the price is marked stale (overrides default staleness bound). */
@@ -3449,7 +3596,7 @@ export interface operations {
                 from?: string;
                 /** @description End timestamp (ISO-8601) */
                 to?: string;
-                /** @description Max number of history records to return */
+                /** @description Max number of history records to return. Values above 500 are rejected with 400. */
                 limit?: number;
             };
             header?: never;
@@ -3484,8 +3631,15 @@ export interface operations {
                     };
                 };
             };
-            /** @description Invalid request parameters */
+            /** @description Invalid request parameters (including `from` later than `to`, or `limit` above 500) */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Pair is not watched on the requested network (`unwatched_pair`) */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -3504,12 +3658,13 @@ export interface operations {
     listDispersion: {
         parameters: {
             query?: {
-                /** @description Optional pair key filter (e.g. XLM/USDC) */
+                /** @description Optional pair filter as `assetA/assetB` (e.g. XLM/USDC; each side a code, `native` or CODE:ISSUER), resolved to the watched pair's key. A pair that is not watched is a 404. */
                 pair?: string;
                 /** @description Stellar network to answer for — `testnet` or `mainnet`. Defaults to this instance's configured `STELLAR_NETWORK`. An unrecognised value is rejected with 400. DB-backed reads are currently served from whichever network this instance indexes, even when another is requested. */
                 network?: components["parameters"]["NetworkQuery"];
                 from?: string;
                 to?: string;
+                /** @description Max number of records to return. Values above 500 are rejected with 400. */
                 limit?: number;
             };
             header?: never;
@@ -3532,8 +3687,15 @@ export interface operations {
                     };
                 };
             };
-            /** @description Invalid request parameters */
+            /** @description Invalid request parameters (including `from` later than `to`, or `limit` above 500) */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Pair is not watched on the requested network (`unwatched_pair`) */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -3739,10 +3901,15 @@ export interface operations {
         parameters: {
             query?: {
                 window?: "1h" | "24h" | "7d";
+                /** @description Maximum number of entries in each list. Clamped to a maximum of 100. A non-numeric value is a 400. */
+                limit?: number;
                 /** @description Stellar network to answer for — `testnet` or `mainnet`. Defaults to this instance's configured `STELLAR_NETWORK`. An unrecognised value is rejected with 400. DB-backed reads are currently served from whichever network this instance indexes, even when another is requested. */
                 network?: components["parameters"]["NetworkQuery"];
             };
-            header?: never;
+            header?: {
+                /** @description Formatting for decimal quantities (prices, volumes, reserves). Set to `string` to serialize high-precision `Decimal(36,18)` quantities as exact strings, preventing IEEE-754 floating-point precision loss. Defaults to `number`. Can also be negotiated via `Accept: application/json; decimals=strings` or query parameter `?decimals=strings`. */
+                "X-Decimal-Format"?: components["parameters"]["DecimalFormatHeader"];
+            };
             path?: never;
             cookie?: never;
         };
@@ -3757,7 +3924,7 @@ export interface operations {
                     "application/json": components["schemas"]["MoversResponse"];
                 };
             };
-            /** @description Invalid window or network */
+            /** @description Invalid window, network or limit */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -3980,9 +4147,16 @@ export interface operations {
     searchDiscoveryResources: {
         parameters: {
             query: {
+                /** @description Free-text query. Each whitespace-separated term is matched on its own; an empty query ranks everything in scope by metadata quality. */
                 q: string;
+                /** @description Results per page. Clamped into [1, 100]; a value that is not an integer is a 400. */
                 limit?: number;
+                /** @description Opaque position in the ranking, from the previous page's `nextCursor`. Not a row id and not an offset. */
                 cursor?: string;
+                /** @description Restrict to one resource type. */
+                type?: "http" | "mcp";
+                /** @description Stellar network to answer for — `testnet` or `mainnet`. Defaults to this instance's configured `STELLAR_NETWORK`. An unrecognised value is rejected with 400. DB-backed reads are currently served from whichever network this instance indexes, even when another is requested. */
+                network?: components["parameters"]["NetworkQuery"];
             };
             header?: never;
             path?: never;
@@ -3996,10 +4170,28 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": Record<string, never>;
+                    "application/json": components["schemas"]["DiscoverySearchResponse"];
+                };
+            };
+            /** @description A `limit` that is not an integer, or a `cursor` that is malformed or does not name a position in this result. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
                 };
             };
             429: components["responses"]["TooManyRequests"];
+            /** @description The catalogue could not be queried. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
         };
     };
     createWebhook: {
@@ -4039,6 +4231,13 @@ export interface operations {
             };
             /** @description Invalid webhook definition */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Pair not watched */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };

@@ -1,6 +1,6 @@
 # Lens — Unified Stellar Price API
 
-[![CI](https://github.com/Miracle656/Lens/actions/workflows/ci.yml/badge.svg)](https://github.com/Miracle656/Lens/actions/workflows/ci.yml)
+[![CI](https://github.com/Divinity-Labs/Lens/actions/workflows/ci.yml/badge.svg)](https://github.com/Divinity-Labs/Lens/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Stellar](https://img.shields.io/badge/Stellar-SDEX%20%2B%20AMM-black)](https://stellar.org)
 [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](CONTRIBUTING.md)
@@ -83,6 +83,9 @@ npx @modelcontextprotocol/inspector npm run mcp:server
 | Aquarius | `aquarius_amm` | Liquidity Pool | Aquarius AMM liquidity pools |
 | DeFindex | `defindex_vault` | Vault | DeFindex yield vaults on Soroban, priced per share |
 | Phoenix | `phoenix_amm` | Liquidity Pool | Phoenix AMM pools on Soroban |
+| KuCoin | `KuCoin` | Order Book | KuCoin centralized spot exchange |
+| Gate.io | `Gate.io` | Order Book | Gate.io centralized spot exchange |
+| Coinbase | `coinbase_cex` | Order Book | Coinbase Exchange centralized spot exchange (public ticker, no API key); off unless enabled per network |
 <!-- VENUES:END -->
 
 ## Endpoints
@@ -179,7 +182,7 @@ the committed table differs from a fresh generation.
 | What is the weighted price of a custom portfolio basket of assets? | `GET /v1/basket` | `GET /basket?asset=XLM&asset=USDC&weight=0.6&weight=0.4&network=testnet` |
 | Do these assets move together, or are they genuinely diversified? | `GET /v1/correlation` | `GET /correlation?asset=XLM&asset=USDC&window=30d&network=testnet` |
 | Which pairs disagree most across venues right now? | `GET /v1/dispersion` | `GET /dispersion?network=testnet` |
-| The venues disagree on this pair — which one is the outlier? | `GET /v1/dispersion/:assetA/:assetB` | `GET /dispersion/XLM/USDC?network=testnet` |
+| The venues disagree on this pair — which one is the outlier? | `GET /v1/dispersion/:assetA/:assetB` | `GET /dispersion/XLM/USDC?network=mainnet` |
 | Is this pair trading above or below the centralised exchanges? | `GET /v1/premium/:assetA/:assetB` | `GET /premium/XLM/USDC?network=testnet` |
 | Is this stablecoin still holding its peg? | `GET /v1/pegs` | `GET /pegs?network=testnet` |
 | How much of the market can Lens actually see? | `GET /v1/coverage` | `GET /coverage?network=testnet` |
@@ -213,6 +216,30 @@ the commented allow-list in [`src/openapi/coverage.ts`](src/openapi/coverage.ts)
 In addition, live service responses are verified against their published schemas on a daily schedule (`05:00 UTC`) via `npm run spec:validate-live` — see [docs/live-spec-validation.md](docs/live-spec-validation.md).
 
 All routes are partitioned into three security and CORS tiers (`public`, `credentialed`, and `admin`) with a split CORS policy — see the [Route Classification & CORS Guide](docs/routes.md).
+
+## API-key authentication
+
+Client API keys must be sent as `Authorization: Bearer <key>`; `X-API-Key` is **not supported**. A key cannot be supplied as a query parameter. The admin credential is separate: set `ADMIN_TOKEN` on the server and send it in `X-Admin-Token` (or Bearer with the *admin* token) when creating or revoking keys. Admin routes bypass client-key auth but enforce their own admin authorization.
+
+To create a key and inspect its usage on a locally configured Lens server, run this example in a shell that has `ADMIN_TOKEN` set to the **same value used by the running server**. No real key is included here:
+
+```bash
+export LENS_URL="http://localhost:3002"
+test -n "$ADMIN_TOKEN" || { echo "Set ADMIN_TOKEN first" >&2; exit 1; }
+RESPONSE="$(curl --fail-with-body -sS -X POST "$LENS_URL/admin/keys" \
+  -H "X-Admin-Token: $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  --data '{"label":"example-client","ratePerMin":60,"ratePerDay":10000}')"
+API_KEY="$(printf '%s' "$RESPONSE" | node -e 'let s="";process.stdin.on("data",c=>s+=c);process.stdin.on("end",()=>process.stdout.write(JSON.parse(s).key))')"
+curl --fail-with-body -sS "$LENS_URL/usage/me" -H "Authorization: Bearer $API_KEY"
+```
+
+The key is returned in plaintext **only in the creation response**. Lens stores its deterministic SHA-256 hash, not plaintext, so save the returned credential securely. The key can later be revoked through `DELETE /admin/keys/:id` using its returned `id` and the admin token. Revoked or expired keys no longer authenticate. Optional `scopes` and `expiresAt` restrict a key; see the admin API for rotation and key listing.
+
+`ratePerMin` (default **60**) and `ratePerDay` (default **10000**) are request-rate limits; a depleted request quota returns 429. Monetary metering uses `dailyQuotaCents` (default **500**) and `monthlyQuotaCents` (default **10000**) with `overagePolicy` (`block`, `charge_402`, or `allow_overage`). `GET /usage/me` shows the calling key's usage.
+
+**Authentication errors:** an absent `Authorization` header produces HTTP 401 with `code: "missing"` and a message naming that header; a malformed or non-Bearer value produces `code: "malformed"`. Unknown, revoked, and expired credentials return distinct 401 codes. The table below enumerates them. An `X-API-Key` header alone is handled as missing. Admin authorization failures use `code: "admin_unauthorized"`.
+
 
 The `?network=testnet\|mainnet` query param (or `x-network` header) selects the
 Stellar network. It is validated on every request — an unrecognised value gets a
@@ -458,6 +485,7 @@ When multiple venues quote the same pair, their prices naturally diverge due to 
 * **Querying Dispersion:**
   * `GET /dispersion/:assetA/:assetB?from=…&to=…&limit=50&network=testnet`
   * `GET /dispersion?pair=XLM/USDC&network=mainnet`
+  * Assets are resolved against the network's watched pairs (`native` = XLM, case-insensitive codes, optional `CODE:ISSUER`); the response's `pairKey` is the stored key (e.g. `USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN/XLM`). An unwatched pair is a 404 `unwatched_pair`; `from` after `to` or `limit` above 500 is a 400 `invalid_parameter`.
 ## MCP server
 
 `npm run mcp:server` starts the Bazaar MCP server ([src/mcp/server.ts](src/mcp/server.ts), wired up in [examples/mcp-server/run.ts](examples/mcp-server/run.ts)). It advertises:
@@ -468,11 +496,12 @@ When multiple venues quote the same pair, their prices naturally diverge due to 
 | `paid_call` | Fetches an x402-gated URL and handles the `402 → sign → retry` loop. | **Yes — it signs with a real Stellar key** |
 | `payment_budget` | Reports the configured limits and what is left of today's budget. | No |
 | `lens_get_price` | Reads Lens's own aggregated price for a watched pair. | No |
+| `lens_quote` | What one order of a size the caller names would cost: the best route, the order-book depth and the price-impact ladder, in one answer. | No |
 | `lens_list_pairs` | Lists the pairs watched on one network, one bounded page at a time, each with its latest price and the issuer of both assets in full. | No |
 | `lens_get_pools` | Lists AMM pools with their newest reserves, spot price and fee — how much liquidity stands behind a pair. | No |
 | `lens_screen_pairs` | Ranks watched pairs by volume, 24h change, price or liquidity, with the same filters as `GET /screener`. | No |
 
-`payment_budget` appears whenever a spend budget is configured, which the example always sets, and `lens_get_price` only where the server can reach Lens's own price data. The three data tools follow the same rule: they are advertised only where the host supplies Lens's data, and each one runs the very function its REST route runs, so a page over MCP is the same rows and cursor as a page over HTTP. Every one of them is served over **either** transport, and the tool list, schemas and error codes are identical whichever you pick. Which transport runs is selected by configuration; **stdio is the default**, so an existing setup needs no changes.
+`payment_budget` appears whenever a spend budget is configured, which the example always sets, and `lens_get_price` only where the server can reach Lens's own price data. The three data tools follow the same rule: they are advertised only where the host supplies Lens's data, and each one runs the very function its REST route runs, so a page over MCP is the same rows and cursor as a page over HTTP. `lens_quote` follows it on the pricing side: it is advertised only where the host can read Lens's markets, and its three legs are the very calls `GET /price/:assetA/:assetB/route`, `GET /price/:assetA/:assetB/depth` and `GET /impact/:assetA/:assetB` make, so one quote over MCP is the same route, depth and impact the three HTTP requests return — at the order size the caller names instead of a fixed 1000. A leg that cannot price the order arrives as a qualified part of the answer (`depth.status: "unavailable"` with its reason, or `impact: null`), never as a zero and never as a failed call; only a read that outright fails answers `ERR_SERVICE_UNREACHABLE`, which means retry. Every one of them is served over **either** transport, and the tool list, schemas and error codes are identical whichever you pick. Which transport runs is selected by configuration; **stdio is the default**, so an existing setup needs no changes.
 
 **⚠️ Warning:** the mainnet key signs with real XLM. Read the configuration,
 spending warning, and worked example before running.
@@ -821,17 +850,32 @@ npm run client:gen
 
 # Type-check the generated client
 npm run client:typecheck
+
+# Build the installable client package to clients/typescript/dist/
+npm run client:build
 ```
 
 CI runs `npm run client:gen` and fails if the committed client differs from the
-regenerated output, so the client can never drift from `openapi.yaml`.
+regenerated output, so the client can never drift from `openapi.yaml`. It also
+packs and installs the built package into a fresh project to verify the package
+exports.
+
+Pack and install `@divinity-labs/lens-client` from the repo (see
+[`clients/typescript/README.md`](clients/typescript/README.md)):
+
+```bash
+npm run client:build
+npm --prefix clients/typescript pack
+# In your application project:
+npm install /path/to/divinity-labs-lens-client-0.2.0.tgz
+```
 
 ```typescript
-import { createLensClient } from "./clients/typescript/src/index.js";
+import { createLensClient } from "@divinity-labs/lens-client";
 
 const client = createLensClient({ baseUrl: "http://localhost:3002" });
 
-const { data, error } = await client.GET("/price/{assetA}/{assetB}", {
+const { data, error } = await client.GET("/v1/price/{assetA}/{assetB}", {
   params: { path: { assetA: "XLM", assetB: "USDC" } },
 });
 if (error) throw new Error(`request failed: ${error}`);
@@ -872,14 +916,17 @@ docker compose ps
 ```
 The API will be available at `http://localhost:3002`. Database migrations run automatically on startup.
 
+`docker compose ps` shows each service's health. `lens` reports `healthy` once `/live` is green — that only means the process is alive and its event loop is turning; it says nothing about boot or dependencies. To tell whether the stack is actually ready to serve, poll `/ready` separately: it stays unhealthy until boot finishes, migrations are applied, and Postgres and Redis are reachable. Until then `lens` shows `starting` (or `unhealthy` if the process dies), even though the process is already listening: `/status` answers as soon as the server listens, so it cannot tell you the stack is ready. `postgres` and `redis` have their own health checks, and Lens waits for both before starting.
+
 ## Quick Start (Manual)
 
 ```bash
-# 1. Start PostgreSQL + Redis
-docker-compose up -d
+# 1. Start PostgreSQL + Redis only — the compose file also defines the
+#    Lens container, which would take port 3002 before step 6 starts it
+docker-compose up -d postgres redis
 
 # 2. Install dependencies
-npm install
+npm ci
 
 # 3. Copy env
 cp .env.example .env
@@ -1011,6 +1058,28 @@ curl -s http://localhost:3002/price/XLM/USDC | jq '{price, ammPrice, lastUpdated
 
 *(Note: timestamp values above reflect the dynamic hourly anchor at seed execution time and request time).*
 
+## Load testing
+
+The price endpoints are load-tested with k6 (`.github/workflows/load.yml`,
+`tests/load/prices.k6.js`), on a schedule and on demand. The acceptance
+criterion is **price p95 < 80ms at 5k RPS**; twap/vwap get a looser
+p95 < 500ms because they compute over a 60-minute window. Thresholds are
+per endpoint, and the k6 summary is uploaded as a `k6-summary` artifact on
+every run, so a failing run still leaves its numbers behind.
+
+To try a small run locally against docker-compose (with k6 installed — see
+https://k6.io/docs/get-started/installation/). The database must be seeded
+first: an empty database has no price points for `/price` to serve.
+
+```bash
+docker compose up -d
+npm run seed -- --network testnet
+RATE=200 DURATION=20s k6 run tests/load/prices.k6.js
+```
+
+(The full 5k RPS run needs a machine with enough headroom to both serve and
+generate the load; a hosted CI runner is the reference environment for it.)
+
 ## Backfill & Ingestion Gap Detection
 
 Lens provides persistent gap detection and an idempotent historical backfill CLI to recover missing trade history and declare incomplete time windows in API responses.
@@ -1122,7 +1191,7 @@ Callers should parse the `Retry-After` header or `retryAfter` field and apply ex
 *\*Required if enabling x402 payment gating.*
 
 ## Stack
-- **Runtime:** Node.js 20 + TypeScript
+- **Runtime:** Node.js 22 + TypeScript
 - **API:** Fastify + Mercurius (GraphQL)
 - **Database:** PostgreSQL + TimescaleDB
 - **Cache:** Redis

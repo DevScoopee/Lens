@@ -4,13 +4,17 @@ import { soroswapAdapter } from './soroswap'
 import { aquariusAdapter } from './aquarius'
 import { defindexAdapter } from './defindex'
 import { phoenixAdapter } from './phoenix'
+import { blendAdapter } from './blend'
 import { kucoinAdapter, startKuCoinIngester } from './kucoin'
 import { gateioAdapter, startGateioIngester } from './gateio'
+import { coinbaseAdapter } from './coinbase'
 import type { VenueAdapter } from './types'
 
 export * from './types'
 export * from './runner'
 export * from './registry'
+export * from './symbols'
+export { isOnChainVenue, getOnChainSources } from './registry'
 export { sdexAdapter, startSDEXIngester } from './sdex'
 export { ammAdapter, startAMMIngester } from './amm'
 export { soroswapAdapter, startSoroswapIngester } from './soroswap'
@@ -20,6 +24,23 @@ export { defindexAdapter, startDeFindexIngester } from './defindex'
 export { phoenixAdapter, startPhoenixIngester } from './phoenix'
 export { kucoinAdapter, startKuCoinIngester } from './kucoin'
 export { gateioAdapter, startGateioIngester } from './gateio'
+export { coinbaseAdapter, startCoinbaseIngester } from './coinbase'
+
+/**
+ * All known venue adapters across on-chain protocols and centralized exchanges.
+ */
+export const allVenueAdapters: VenueAdapter[] = [
+  sdexAdapter,
+  ammAdapter,
+  soroswapAdapter,
+  aquariusAdapter,
+  blendAdapter,
+  defindexAdapter,
+  phoenixAdapter,
+  kucoinAdapter,
+  gateioAdapter,
+  coinbaseAdapter,
+]
 
 /**
  * Registry of default baseline venue adapters.
@@ -149,6 +170,20 @@ export const VENUE_CLASSIFICATIONS: Record<string, VenueClassificationInfo> = {
     classification: 'primary',
     reasoning:
       'Centralized spot exchange order book. Independent order matching establishing external market reference prices.',
+  },
+  coinbase_cex: {
+    name: 'Coinbase',
+    source: 'coinbase_cex',
+    classification: 'primary',
+    reasoning:
+      'Centralized spot exchange order book (Coinbase Exchange). Independent order matching establishing external market reference prices. Rows are ticker quotes written with zero volume, so it adds nothing to volume totals either way.',
+  },
+  Coinbase: {
+    name: 'Coinbase',
+    source: 'coinbase_cex',
+    classification: 'primary',
+    reasoning:
+      'Centralized spot exchange order book (Coinbase Exchange). Independent order matching establishing external market reference prices. Rows are ticker quotes written with zero volume, so it adds nothing to volume totals either way.',
   },
 }
 

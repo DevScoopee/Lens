@@ -18,6 +18,9 @@ import {
   isPrimaryVenue,
   isAggregatorVenue,
   getVenueReasoning,
+  registeredVenues,
+  allVenueAdapters,
+  resolveVenueSymbol,
   type VenueAdapter,
 } from '../ingest/venues'
 
@@ -127,6 +130,8 @@ describe('VenueAdapter Interface and Runner (#218)', () => {
     const customAdapter: VenueAdapter = {
       name: 'CustomDEX',
       source: 'custom_dex',
+      type: 'Liquidity Pool',
+      description: 'Custom test venue adapter',
       sourceTimeCapability: { status: 'unavailable' },
       classification: 'primary',
       isEnabled: () => false,
@@ -151,9 +156,14 @@ describe('venue classification has one source of truth (#244)', () => {
   // beside it. Two records of the same fact drift, and this one decides whether
   // a venue's volume is counted toward the published net total — so the
   // disagreement has to fail the build, not be resolved quietly at runtime.
+  // Every adapter the registry can start, not only the on-chain baseline in
+  // `venueAdapters`: the exchange venues (KuCoin, Gate.io, Coinbase) live only
+  // in `registeredVenues`, and their rows reach the same volume totals.
+  const allAdapters = [...new Set([...venueAdapters, ...registeredVenues.map((reg) => reg.adapter)])]
+
   it('agrees with every registered adapter', () => {
     const disagreements: string[] = []
-    for (const adapter of venueAdapters) {
+    for (const adapter of allAdapters) {
       const documented =
         VENUE_CLASSIFICATIONS[adapter.source] ?? VENUE_CLASSIFICATIONS[adapter.name]
       if (!documented) {
@@ -170,7 +180,7 @@ describe('venue classification has one source of truth (#244)', () => {
   })
 
   it('documents reasoning for every registered adapter', () => {
-    const missing = venueAdapters
+    const missing = allAdapters
       .filter((adapter) => !getVenueReasoning(adapter.source) && !getVenueReasoning(adapter.name))
       .map((adapter) => `${adapter.name} (${adapter.source})`)
     expect(missing).toEqual([])
@@ -192,5 +202,19 @@ describe('venue classification has one source of truth (#244)', () => {
     // ingested at all.
     expect(getVenueClassification('some_cex_feed')).toBe('primary')
     expect(isAggregatorVenue('some_cex_feed')).toBe(false)
+  })
+
+  it('ensures every adapter in allVenueAdapters maps to a unique, legal Soroban symbol (#755)', () => {
+    expect(allVenueAdapters.length).toBeGreaterThanOrEqual(9)
+    const seenSymbols = new Set<string>()
+    for (const adapter of allVenueAdapters) {
+      const sym = resolveVenueSymbol(adapter.source)
+      expect(sym).not.toBeNull()
+      expect(sym!.length).toBeGreaterThan(0)
+      expect(sym!.length).toBeLessThanOrEqual(32)
+      expect(/^[A-Za-z0-9_]+$/.test(sym!)).toBe(true)
+      expect(seenSymbols.has(sym!)).toBe(false)
+      seenSymbols.add(sym!)
+    }
   })
 })
