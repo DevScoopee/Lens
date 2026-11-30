@@ -97,7 +97,7 @@ vi.mock('@prisma/client', () => ({
   PrismaClient: class FakePrismaClient {},
 }))
 
-import { upsertPricePoints, type PricePointWrite } from '../db'
+import { upsertPricePoints, synthesizeEventId, type PricePointWrite } from '../db'
 import { price_points_duplicate_total, price_points_inserted_total } from '../metrics'
 
 /** A full USDC issuer address, kept whole per the repo convention. */
@@ -171,14 +171,14 @@ describe('replaying a batch never stores the same trade twice (#237)', () => {
     try {
       vi.setSystemTime(new Date('2026-10-17T08:00:00.000Z'))
       const batch = [point({ eventId: undefined, timestamp: undefined, observedAt: undefined })]
-      expect((await upsertPricePoints(batch, 'testnet')).count).toBe(1)
+      expect((await upsertPricePoints(batch, 'testnet')).inserted).toHaveLength(1)
       const firstId = fakeTable[0].eventId
       expect(firstId).toBeDefined()
 
       // Replay at a later wall-clock time with identical content
       vi.setSystemTime(new Date('2026-10-17T08:00:05.000Z'))
       const replay = [point({ eventId: undefined, timestamp: undefined, observedAt: undefined })]
-      expect((await upsertPricePoints(replay, 'testnet')).count).toBe(0)
+      expect((await upsertPricePoints(replay, 'testnet')).inserted).toHaveLength(0)
       expect(fakeTable.length).toBe(1)
       expect(fakeTable[0].eventId).toBe(firstId)
     } finally {

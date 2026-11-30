@@ -39,6 +39,9 @@ vi.mock('pg', () => ({
     query(...args: any[]) {
       return mockQuery(...args)
     }
+    on() {
+      return this
+    }
   },
 }))
 

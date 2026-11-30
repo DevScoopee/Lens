@@ -3,8 +3,15 @@ import { Pool } from 'pg'
 import { createHash, randomUUID } from 'node:crypto'
 import {
   db_query_duration_seconds,
+  db_pool_connections_in_use,
+  db_pool_connections_idle,
+  db_pool_connections_waiting,
+  db_pool_exhaustion_errors_total,
+  setPoolMetricsUpdater,
+  price_points_accepted_total,
   price_points_duplicate_total,
   price_points_inserted_total,
+  price_points_quarantined_total,
   price_rejected_total,
 } from './metrics'
 import { config, type NetworkName } from './config'
@@ -218,7 +225,7 @@ export interface PricePointWrite {
   ledger: number
   observedAt?: Date
   sourceTime?: Date | null
-  timestamp: Date
+  timestamp?: Date
   eventId?: string
 }
 
@@ -243,17 +250,14 @@ export async function upsertPricePoints(
   points: PricePointWrite[],
   network: NetworkName
 ): Promise<PricePointWriteResult> {
-  const accepted: ResolvedPricePoint[] = []
+  const boundsAccepted: PricePointWrite[] = []
   const quarantined: PricePointWrite[] = []
   for (const point of points) {
     if (!isPlausiblePrice(point.price)) {
       quarantined.push(point)
       continue
     }
-    accepted.push({
-      ...point,
-      eventId: point.eventId || synthesizeEventId(network, point),
-    })
+    boundsAccepted.push(point)
   }
 
   for (const point of quarantined) {
@@ -261,7 +265,58 @@ export async function upsertPricePoints(
       pair: point.pairKey, network, venue: point.source, reason: 'out_of_bounds',
     })
   }
+
+  let plausible = boundsAccepted
+  if (boundsAccepted.length > 0 && typeof (prisma as any)?.pricePoint?.findMany === 'function') {
+    const partitioned = await partitionPricePointsByPlausibility(
+      boundsAccepted.map(point => ({
+        ...point,
+        timestamp: point.timestamp ?? point.observedAt ?? new Date(),
+      })) as any,
+      network,
+      { prismaClient: prisma }
+    )
+    plausible = partitioned.accepted as PricePointWrite[]
+    if (partitioned.quarantined.length > 0) {
+      quarantined.push(...(partitioned.quarantined as PricePointWrite[]))
+      if ((prisma as any).quarantinedPricePoint?.createMany) {
+        await (prisma as any).quarantinedPricePoint.createMany({
+          data: partitioned.quarantined.map(q => ({
+            network,
+            assetA: q.assetA,
+            assetB: q.assetB,
+            pairKey: q.pairKey,
+            source: q.source,
+            poolId: q.poolId ?? null,
+            price: q.price,
+            baseVolume: q.baseVolume,
+            counterVolume: q.counterVolume,
+            ledger: q.ledger,
+            timestamp: q.timestamp,
+            eventId: q.eventId ?? null,
+            referenceMedian: q.referenceMedian,
+            rejectionReason: q.rejectionReason,
+            rejectionBound: q.rejectionBound,
+            quarantinedAt: q.quarantinedAt,
+          })),
+        })
+      }
+      for (const q of partitioned.quarantined) {
+        price_points_quarantined_total.inc({ source: q.source, network })
+      }
+    }
+  }
+
+  const accepted: ResolvedPricePoint[] = plausible.map(point => ({
+    ...point,
+    eventId: point.eventId || synthesizeEventId(network, point),
+  }))
+
   if (accepted.length === 0) return { inserted: [], duplicate: [], quarantined }
+
+  for (const point of accepted) {
+    price_points_accepted_total.inc({ source: point.source, network })
+  }
 
   const ids = accepted.map(() => randomUUID())
   const values: unknown[] = []
@@ -279,7 +334,7 @@ export async function upsertPricePoints(
       point.baseVolume,
       point.counterVolume,
       point.ledger,
-      point.timestamp,
+      point.timestamp ?? point.observedAt ?? new Date(),
       point.eventId,
     )
     return `($${start}, $${start + 1}, $${start + 2}, $${start + 3}, $${start + 4}, $${start + 5}, $${start + 6}, $${start + 7}, $${start + 8}, $${start + 9}, $${start + 10}, $${start + 11}, $${start + 12})`

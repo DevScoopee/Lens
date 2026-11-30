@@ -360,6 +360,14 @@ export async function ingestPool(
       return
     }
 
+    // Cycle-deadline checkpoint (#351), ahead of the write: nothing has been
+    // written yet, so skipping leaves no partial state — the reserves are
+    // re-read next cycle. The write itself is one upsert, so it commits whole
+    // or not at all, and Soroswap keeps no cursor whose advance could be
+    // separated from it.
+    if (signal?.aborted) return
+
+    const now = new Date()
     const { inserted } = await upsertPricePoints(
       [
         {
@@ -392,10 +400,8 @@ export async function ingestPool(
     markIngestSuccess('Soroswap', network)
     if (inserted.length === 0) return
 
-    if (acceptedPoints.length > 0) {
-      const trackerKey = pair.pairKey
-      const { previousPrice } = setLastPrice('Soroswap', network, trackerKey, spotPrice)
-
+    const trackerKey = pair.pairKey
+    const { previousPrice } = setLastPrice('Soroswap', network, trackerKey, spotPrice)
 
     publishPriceUpdate({
       pair: pair.pairKey,
@@ -403,19 +409,19 @@ export async function ingestPool(
       ts: (
         inserted[inserted.length - 1].sourceTime ??
         inserted[inserted.length - 1].observedAt ??
-        inserted[inserted.length - 1].timestamp
+        inserted[inserted.length - 1].timestamp ??
+        new Date()
       ).toISOString(),
       network,
     })
 
-      dispatchPriceUpdate({
-        assetA: pair.assetA.code,
-        assetB: pair.assetB.code,
-        previousPrice,
-        currentPrice: spotPrice,
-        network,
-      }).catch((err) => log.error({ pool: poolEntry.poolAddress, err }, 'webhook dispatch error'))
-    }
+    dispatchPriceUpdate({
+      assetA: pair.assetA.code,
+      assetB: pair.assetB.code,
+      previousPrice,
+      currentPrice: spotPrice,
+      network,
+    }).catch((err) => log.error({ pool: poolEntry.poolAddress, err }, 'webhook dispatch error'))
 
     log.info(
       { pair: pair.pairKey, pool: poolEntry.poolAddress, price: spotPrice },

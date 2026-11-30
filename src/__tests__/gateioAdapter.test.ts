@@ -1,7 +1,9 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 
 const mocks = vi.hoisted(() => ({
-  upsertPricePoints: vi.fn().mockResolvedValue(undefined),
+  upsertPricePoints: vi.fn().mockImplementation((points: any[]) =>
+    Promise.resolve({ inserted: points, duplicate: [], quarantined: [] })
+  ),
   dispatchPriceUpdate: vi.fn().mockResolvedValue(undefined),
   publishPriceUpdate: vi.fn(),
 }))

@@ -124,6 +124,7 @@ export async function snapshotPool(
 
     // Also record spot price as a price point (no volume — it's a snapshot, not a trade)
     if (spotPrice > 0) {
+      const now = new Date()
       const { inserted } = await upsertPricePoints(
         [
           {
@@ -160,10 +161,16 @@ export async function snapshotPool(
       const trackerKey = pair.pairKey
       const { previousPrice } = setLastPrice('AMM', network, trackerKey, spotPrice)
 
+      const latestSnapshot = inserted[inserted.length - 1]
       publishPriceUpdate({
         pair: pair.pairKey,
         price: spotPrice,
-        ts: inserted[inserted.length - 1].timestamp.toISOString(),
+        ts: (
+          latestSnapshot.sourceTime ??
+          latestSnapshot.observedAt ??
+          latestSnapshot.timestamp ??
+          new Date()
+        ).toISOString(),
         network,
       })
 
@@ -265,7 +272,7 @@ export async function ingestPoolTrades(
     last_trade_timestamp.set(
       { pair: pair.pairKey, network },
       Math.floor(
-        (latest.sourceTime ?? latest.observedAt ?? latest.timestamp).getTime() / 1000
+        (latest.sourceTime ?? latest.observedAt ?? latest.timestamp ?? new Date()).getTime() / 1000
       )
     )
     log.info({ pair: pair.pairKey, pool: pool.id, trades: inserted.length }, 'ingested pool trades')
@@ -273,13 +280,17 @@ export async function ingestPoolTrades(
     publishPriceUpdate({
       pair: pair.pairKey,
       price: currentPrice,
-      ts: (latest.sourceTime ?? latest.observedAt ?? latest.timestamp).toISOString(),
+      ts: (latest.sourceTime ?? latest.observedAt ?? latest.timestamp ?? new Date()).toISOString(),
       network,
     })
 
-    const lastRecord = records[records.length - 1]
-    await setIndexerCursor(stateId, lastRecord.paging_token, network, ledgers[ledgers.length - 1])
-    log.info({ pair: pair.pairKey, pool: pool.id, trades: points.length, accepted: acceptedPoints.length }, 'ingested pool trades')
+    dispatchPriceUpdate({
+      assetA: pair.assetA.code,
+      assetB: pair.assetB.code,
+      previousPrice,
+      currentPrice,
+      network,
+    }).catch((err) => log.error({ pool: pool.id, err }, 'webhook dispatch error'))
   } catch (err) {
     if (err instanceof HorizonRateLimitError) throw err
     log.error({ pool: pool.id, err }, 'trade ingest error')

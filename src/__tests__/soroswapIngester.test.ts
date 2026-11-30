@@ -38,8 +38,8 @@ vi.mock('../events', () => ({
   publishPriceUpdate: vi.fn(),
 }))
 
-vi.mock('../ingesters/soroswap', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../ingesters/soroswap')>()
+vi.mock('../ingest/venues/soroswap', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../ingest/venues/soroswap')>()
   return {
     ...actual,
     fetchPoolReserves: vi.fn(),

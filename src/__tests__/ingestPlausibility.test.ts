@@ -29,6 +29,52 @@ interface MockQuarantinedRow extends MockPricePointRow {
 let storedPricePoints: MockPricePointRow[] = []
 let storedQuarantinedPoints: MockQuarantinedRow[] = []
 
+vi.mock('pg', () => ({
+  Pool: class FakePool {
+    query(sql: string, values?: unknown[]) {
+      if (!/^\s*INSERT INTO price_points/i.test(sql) || !values) {
+        return Promise.resolve({ rows: [], rowCount: 0 })
+      }
+      const COLUMNS = 13
+      const inserted: { id: string }[] = []
+      for (let i = 0; i < values.length / COLUMNS; i++) {
+        const base = i * COLUMNS
+        const row: MockPricePointRow = {
+          id: values[base] as string,
+          network: values[base + 1] as string,
+          assetA: values[base + 2] as string,
+          assetB: values[base + 3] as string,
+          pairKey: values[base + 4] as string,
+          source: values[base + 5] as string,
+          poolId: (values[base + 6] as string | null) ?? null,
+          price: values[base + 7],
+          baseVolume: values[base + 8],
+          counterVolume: values[base + 9],
+          ledger: values[base + 10] as number,
+          timestamp: new Date(values[base + 11] as string),
+          eventId: (values[base + 12] as string | null) ?? null,
+        }
+        const exists = storedPricePoints.some(
+          p =>
+            (p.id === row.id && p.timestamp.getTime() === row.timestamp.getTime()) ||
+            (row.eventId != null &&
+              p.network === row.network &&
+              p.source === row.source &&
+              p.eventId === row.eventId),
+        )
+        if (!exists) {
+          storedPricePoints.push(row)
+          inserted.push({ id: row.id as string })
+        }
+      }
+      return Promise.resolve({ rows: inserted, rowCount: inserted.length })
+    }
+    on() {
+      return this
+    }
+  },
+}))
+
 // Set global prisma before db.ts is loaded to avoid real PrismaClient connecting
 const mockPrisma = {
   pricePoint: {
@@ -126,7 +172,7 @@ describe('Issue #238: Ingest-Time Price Tick Plausibility & Quarantine', () => {
     }
 
     const res = await upsertPricePoints([anomalousTick], network)
-    expect(res.count).toBe(0)
+    expect(res.inserted).toHaveLength(0)
 
     // Defect check: anomalous tick must NOT be in price_points table
     const storedAnomalousInPricePoints = storedPricePoints.find((p) => p.price === 140.0)
@@ -166,7 +212,7 @@ describe('Issue #238: Ingest-Time Price Tick Plausibility & Quarantine', () => {
     }
 
     const resPlausible = await upsertPricePoints([plausibleTick], network)
-    expect(resPlausible.count).toBe(1)
+    expect(resPlausible.inserted).toHaveLength(1)
     expect(storedPricePoints).toHaveLength(4)
     expect(storedPricePoints.find((p) => p.price === 102.0)).toBeDefined()
 
@@ -221,7 +267,7 @@ describe('Issue #238: Ingest-Time Price Tick Plausibility & Quarantine', () => {
     }
 
     const res = await upsertPricePoints([crashTick], network)
-    expect(res.count).toBe(0)
+    expect(res.inserted).toHaveLength(0)
     expect(storedPricePoints.find((p) => p.price === 60.0)).toBeUndefined()
 
     const q = storedQuarantinedPoints.find((p) => p.price === 60.0)

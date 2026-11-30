@@ -94,7 +94,9 @@ beforeEach(() => {
   ingester_abandoned_cycles_total.reset()
   mocks.getIndexerState.mockResolvedValue({ cursor: '0', ledger: 64702061 })
   mocks.getActivePairs.mockReturnValue([pair])
-  mocks.upsertPricePoints.mockResolvedValue(1)
+  mocks.upsertPricePoints.mockImplementation((points: any[]) =>
+    Promise.resolve({ inserted: points, duplicate: [], quarantined: [] })
+  )
   mocks.setIndexerCursor.mockResolvedValue(undefined)
   mocks.dispatchPriceUpdate.mockResolvedValue(undefined)
 })

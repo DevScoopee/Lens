@@ -193,8 +193,8 @@ async function backfillSdexTrades(
 
         const derived = deriveSdexPricePoints(raw, pair)
         if (derived && derived.points.length > 0) {
-          const count = await upsertPricePoints(derived.points, network)
-          totalIngested += count
+          const { inserted } = await upsertPricePoints(derived.points, network)
+          totalIngested += inserted.length
         }
       }
 
@@ -285,8 +285,8 @@ async function backfillAmmTrades(
               }
             })
 
-            const count = await upsertPricePoints(points, network)
-            totalIngested += count
+            const { inserted } = await upsertPricePoints(points, network)
+            totalIngested += inserted.length
           }
         }
 

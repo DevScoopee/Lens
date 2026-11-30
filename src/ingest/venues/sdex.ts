@@ -148,20 +148,6 @@ export async function writeSdexPricePoints(
   // The page was fetched successfully even when every row was a replay. That
   // is liveness, not new data: only `inserted` rows move counters or events.
   markIngestSuccess('SDEX', network)
-  const acceptedPoints: VenuePricePoint[] = (res && typeof res === 'object' && 'acceptedPoints' in res)
-    ? (res as any).acceptedPoints
-    : points
-
-  if (acceptedPoints.length > 0) {
-    const latest = acceptedPoints[acceptedPoints.length - 1]
-    const { previousPrice, currentPrice } = setLastPrice('SDEX', network, trackerKey, latest.price)
-
-    trades_ingested_total.inc({ pair: pair.pairKey, network }, acceptedPoints.length)
-    const tradeTime = latest.sourceTime ?? latest.observedAt ?? latest.timestamp
-    last_trade_timestamp.set(
-      { pair: pair.pairKey, network },
-      Math.floor(tradeTime.getTime() / 1000)
-    )
 
   await setIndexerCursor(stateId, lastPagingToken, network, finalLedger)
   if (inserted.length === 0) return
@@ -174,7 +160,7 @@ export async function writeSdexPricePoints(
   last_trade_timestamp.set(
     { pair: pair.pairKey, network },
     Math.floor(
-      (latest.sourceTime ?? latest.observedAt ?? latest.timestamp).getTime() / 1000
+      (latest.sourceTime ?? latest.observedAt ?? latest.timestamp ?? new Date()).getTime() / 1000
     )
   )
   log.info({ pair: pair.pairKey, trades: inserted.length }, 'ingested trades')
@@ -182,12 +168,17 @@ export async function writeSdexPricePoints(
   publishPriceUpdate({
     pair: pair.pairKey,
     price: currentPrice,
-    ts: (latest.sourceTime ?? latest.observedAt ?? latest.timestamp).toISOString(),
+    ts: (latest.sourceTime ?? latest.observedAt ?? latest.timestamp ?? new Date()).toISOString(),
     network,
   })
 
-  await setIndexerCursor(stateId, lastPagingToken, network, finalLedger)
-  log.info({ pair: pair.pairKey, trades: points.length, accepted: acceptedPoints.length }, 'ingested trades')
+  dispatchPriceUpdate({
+    assetA: pair.assetA.code,
+    assetB: pair.assetB.code,
+    previousPrice,
+    currentPrice,
+    network,
+  }).catch((err) => log.error({ pair: pair.pairKey, err }, 'webhook dispatch error'))
 }
 
 export async function ingestPair(pair: WatchedPair, network: NetworkName = activeNetwork, signal?: AbortSignal): Promise<void> {
