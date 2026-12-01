@@ -39,33 +39,61 @@ export interface ThresholdOptions {
   deadBandBps?: number
 }
 
+function computeBandOffset(threshold: number, options: ThresholdOptions = {}): number {
+  // Band offset in price units. Relative to the threshold (not absolute) so a
+  // 10 bps band is equally tight for XLM at 0.12 and BTC at 60,000.
+  return (Math.max(0, options.deadBandBps ?? 0) / 10_000) * Math.abs(threshold)
+}
+
+/**
+ * True when `price` sits on the far (re-arm) side of the threshold's dead band.
+ * A webhook only arms once the price has visited this side, so gradual climbs
+ * through the band stay armed and hovering inside the band does not re-arm.
+ */
+export function isOnFarSideOfBand(
+  subscription: Pick<ThresholdAlertSubscription, 'threshold'> & { direction: string },
+  price: number,
+  options: ThresholdOptions = {},
+): boolean {
+  if (!isThresholdDirection(subscription.direction)) {
+    throw new Error(`Unsupported threshold direction: ${subscription.direction}`)
+  }
+  const bandOffset = computeBandOffset(subscription.threshold, options)
+  if (subscription.direction === 'above') {
+    return bandOffset > 0
+      ? price <= subscription.threshold - bandOffset
+      : price < subscription.threshold
+  }
+  return bandOffset > 0
+    ? price >= subscription.threshold + bandOffset
+    : price > subscription.threshold
+}
+
+/**
+ * True when `price` has reached or passed the webhook's trigger side.
+ */
+export function hasCrossedThreshold(
+  subscription: Pick<ThresholdAlertSubscription, 'threshold'> & { direction: string },
+  price: number,
+): boolean {
+  if (!isThresholdDirection(subscription.direction)) {
+    throw new Error(`Unsupported threshold direction: ${subscription.direction}`)
+  }
+  return subscription.direction === 'above'
+    ? price >= subscription.threshold
+    : price <= subscription.threshold
+}
+
 export function crossesThreshold(
   subscription: Pick<ThresholdAlertSubscription, 'threshold'> & { direction: string },
   previousPrice: number,
   currentPrice: number,
   options: ThresholdOptions = {},
 ): boolean {
-  if (!isThresholdDirection(subscription.direction)) {
-    throw new Error(`Unsupported threshold direction: ${subscription.direction}`)
-  }
-
-  // Band offset in price units. Relative to the threshold (not absolute) so a
-  // 10 bps band is equally tight for XLM at 0.12 and BTC at 60,000.
-  const bandOffset = (Math.max(0, options.deadBandBps ?? 0) / 10_000) * Math.abs(subscription.threshold)
-
-  if (subscription.direction === 'above') {
-    // Armed below the band; a price already inside it is not a fresh crossing.
-    const armed = bandOffset > 0
-      ? previousPrice <= subscription.threshold - bandOffset
-      : previousPrice < subscription.threshold
-    return armed && currentPrice >= subscription.threshold
-  }
-
-  // Armed above the band; a price already inside it is not a fresh crossing.
-  const armed = bandOffset > 0
-    ? previousPrice >= subscription.threshold + bandOffset
-    : previousPrice > subscription.threshold
-  return armed && currentPrice <= subscription.threshold
+  return (
+    isOnFarSideOfBand(subscription, previousPrice, options) &&
+    hasCrossedThreshold(subscription, currentPrice)
+  )
 }
 
 export function buildThresholdAlertPayload(

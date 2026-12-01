@@ -32,9 +32,11 @@
 import { prisma } from '../db'
 import { activeNetwork, config, type NetworkName } from '../config'
 import { getPairsForNetwork } from '../pairsRegistry'
-import { getAggregatedPrice } from '../aggregator/vwap'
+import { getAggregatedAlertPrice } from '../aggregator/vwap'
 import { createLogger } from '../logger'
-import { dispatchPriceUpdate } from '../webhookDispatcher'
+import { deliverThresholdAlert } from '../webhookDispatcher'
+import { hasCrossedThreshold, isOnFarSideOfBand } from './threshold'
+import type { WatchedPair } from '../types'
 
 const log = createLogger('alerts:evaluator')
 
@@ -45,14 +47,59 @@ export interface AlertEvaluationResult {
   pairsSeeded: number
 }
 
-function codePairKey(assetA: string, assetB: string): string {
-  return `${assetA.toUpperCase()}/${assetB.toUpperCase()}`
+interface ParsedAssetRef {
+  code: string
+  issuer: string | null
+}
+
+function parseAssetRef(raw: string): ParsedAssetRef {
+  const trimmed = raw.trim()
+  if (trimmed.toLowerCase() === 'native') return { code: 'XLM', issuer: null }
+  const [code = '', issuer] = trimmed.split(':')
+  return {
+    code: code.toUpperCase(),
+    issuer: issuer ? issuer.toUpperCase() : null,
+  }
+}
+
+function matchesAssetSide(
+  whSide: ParsedAssetRef,
+  pairSide: { code: string; issuer?: string | null },
+): boolean {
+  if (whSide.code !== pairSide.code.toUpperCase()) return false
+  if (!whSide.issuer) return true
+  return !!pairSide.issuer && whSide.issuer === pairSide.issuer.toUpperCase()
+}
+
+/**
+ * Resolves a webhook subscription to at most one watched pair on `network`,
+ * honouring the issuer when supplied so two pairs sharing asset codes with
+ * different issuers never both fire the same webhook.
+ */
+function matchWebhookToPair(
+  wh: { assetA: string; assetB: string },
+  pairs: readonly WatchedPair[],
+): WatchedPair | undefined {
+  const whA = parseAssetRef(wh.assetA)
+  const whB = parseAssetRef(wh.assetB)
+  return pairs.find(pair => matchesAssetSide(whA, pair.assetA) && matchesAssetSide(whB, pair.assetB))
+}
+
+function isWithinCooldown(
+  lastFiredAt: Date | string | null | undefined,
+  nowMs: number,
+  cooldownSeconds: number,
+): boolean {
+  if (cooldownSeconds <= 0 || !lastFiredAt) return false
+  const lastMs = lastFiredAt instanceof Date ? lastFiredAt.getTime() : new Date(lastFiredAt).getTime()
+  return Number.isFinite(lastMs) && nowMs - lastMs < cooldownSeconds * 1000
 }
 
 /**
  * One evaluation pass for `network`: read the aggregate price of every watched
- * pair that has webhooks, compare it with the previous stored price, dispatch a
- * crossing, then store the new price.
+ * pair that has webhooks, skip stale observations, maintain each webhook's
+ * durable armed/fired state, and claim crossings with a single conditional
+ * update before delivery so cool-downs only start on successful delivery.
  *
  * Exported (rather than only used by the timer) so tests can drive a pass.
  */
@@ -61,72 +108,156 @@ export async function evaluateAlertsOnce(
 ): Promise<AlertEvaluationResult> {
   const webhooks = await prisma.webhook.findMany({
     where: { network },
-    select: { assetA: true, assetB: true },
   })
 
   if (webhooks.length === 0) return { pairsEvaluated: 0, pairsSeeded: 0 }
 
-  // A webhook names assets by code (no issuer), which is exactly how
-  // dispatchPriceUpdate has always matched them, so the same ordered code pair
-  // is the join between a subscription and a watched pair.
-  const subscribed = new Set(webhooks.map(wh => codePairKey(wh.assetA, wh.assetB)))
-  const pairs = getPairsForNetwork(network).filter(pair =>
-    subscribed.has(codePairKey(pair.assetA.code, pair.assetB.code))
-  )
+  const watchedPairs = getPairsForNetwork(network)
+  const grouped = new Map<string, { pair: WatchedPair; webhooks: typeof webhooks }>()
+
+  for (const wh of webhooks) {
+    const pair = matchWebhookToPair(wh, watchedPairs)
+    if (!pair) continue
+    let entry = grouped.get(pair.pairKey)
+    if (!entry) {
+      entry = { pair, webhooks: [] }
+      grouped.set(pair.pairKey, entry)
+    }
+    entry.webhooks.push(wh)
+  }
+
+  if (grouped.size === 0) return { pairsEvaluated: 0, pairsSeeded: 0 }
+
+  const pairKeys = Array.from(grouped.keys())
+  const existingStates = await prisma.alertPriceState.findMany({
+    where: { network, pairKey: { in: pairKeys } },
+  })
+  const stateByPair = new Map(existingStates.map(s => [s.pairKey, Number(s.price)]))
+
+  const deadBandBps = config.alerts.deadBandBps
+  const cooldownSeconds = config.alerts.cooldownSeconds
+  const cooldownMs = Math.max(0, cooldownSeconds) * 1000
 
   let pairsEvaluated = 0
   let pairsSeeded = 0
 
-  for (const pair of pairs) {
+  for (const { pair, webhooks: pairWebhooks } of grouped.values()) {
     pairsEvaluated++
 
-    // The same value /price serves. The numeric overload is used because the
-    // threshold comparison below is the existing numeric path
-    // (`crossesThreshold` / `webhooks.threshold Float`); no new arithmetic is
-    // introduced here beyond that comparison.
-    const aggregated = await getAggregatedPrice(pair.pairKey, network)
+    const aggregated = await getAggregatedAlertPrice(pair.pairKey, network)
     const currentPrice = aggregated.price
 
-    // No observation for this pair on this network yet. Skipping (rather than
-    // seeding 0) keeps a new pair from looking like a fall from 0 to its first
-    // price, and keeps a gap from firing a "below" alert for free.
-    if (!Number.isFinite(currentPrice) || currentPrice <= 0) continue
+    // Skip observations with no positive price or stale/unknown data without
+    // advancing alert_price_states or changing any webhook's armed state.
+    if (
+      !Number.isFinite(currentPrice)
+      || currentPrice <= 0
+      || aggregated.stale
+      || aggregated.confidence === 'unknown'
+    ) {
+      continue
+    }
 
     const where = { network_pairKey: { network, pairKey: pair.pairKey } }
-    const state = await prisma.alertPriceState.findUnique({ where })
     const storedPrice = currentPrice.toString()
+    const previousPrice = stateByPair.get(pair.pairKey)
 
-    if (!state) {
-      // First time this pair is evaluated on this network. Seed the row and
-      // stay silent: nothing crossed, this is the baseline.
+    if (previousPrice === undefined) {
+      // First time this pair is evaluated on this network. Seed the baseline
+      // and initialize each webhook's armed state without alerting.
       pairsSeeded++
       await prisma.alertPriceState.upsert({
         where,
         create: { network, pairKey: pair.pairKey, price: storedPrice },
         update: { price: storedPrice },
       })
+      for (const wh of pairWebhooks) {
+        if (wh.armed === null || wh.armed === undefined) {
+          await prisma.webhook.updateMany({
+            where: { id: wh.id, armed: null },
+            data: { armed: isOnFarSideOfBand(wh, currentPrice, { deadBandBps }) },
+          })
+        }
+      }
       continue
     }
 
-    const previousPrice = Number(state.price)
-
     if (previousPrice !== currentPrice) {
-      await dispatchPriceUpdate({
-        assetA: pair.assetA.code,
-        assetB: pair.assetB.code,
-        previousPrice,
-        currentPrice,
-        network,
+      await prisma.alertPriceState.upsert({
+        where,
+        create: { network, pairKey: pair.pairKey, price: storedPrice },
+        update: { price: storedPrice },
       })
     }
 
-    // Always advance the stored price, even when nothing fired: the next pass
-    // must compare against this observation, not an older one.
-    await prisma.alertPriceState.upsert({
-      where,
-      create: { network, pairKey: pair.pairKey, price: storedPrice },
-      update: { price: storedPrice },
-    })
+    const nowMs = Date.now()
+    const timestamp = new Date(nowMs).toISOString()
+
+    await Promise.allSettled(
+      pairWebhooks.map(async wh => {
+        if (wh.armed === null || wh.armed === undefined) {
+          await prisma.webhook.updateMany({
+            where: { id: wh.id, armed: null },
+            data: { armed: isOnFarSideOfBand(wh, currentPrice, { deadBandBps }) },
+          })
+          return
+        }
+
+        if (wh.armed === false) {
+          if (isOnFarSideOfBand(wh, currentPrice, { deadBandBps })) {
+            await prisma.webhook.updateMany({
+              where: { id: wh.id, armed: false },
+              data: { armed: true },
+            })
+          }
+          return
+        }
+
+        if (!hasCrossedThreshold(wh, currentPrice)) {
+          // Stay armed while approaching or traversing inside the dead band.
+          return
+        }
+
+        if (isWithinCooldown(wh.lastFiredAt, nowMs, cooldownSeconds)) {
+          // Second real crossing inside the cool-down window is dropped, not
+          // deferred: disarm without delivering so it won't fire once expired.
+          await prisma.webhook.updateMany({
+            where: { id: wh.id, armed: true },
+            data: { armed: false },
+          })
+          return
+        }
+
+        const cutoff = new Date(nowMs - cooldownMs)
+        const claimed = await prisma.webhook.updateMany({
+          where: {
+            id: wh.id,
+            armed: true,
+            ...(cooldownMs > 0
+              ? { OR: [{ lastFiredAt: null }, { lastFiredAt: { lte: cutoff } }] }
+              : {}),
+          },
+          data: { armed: false },
+        })
+
+        if (claimed.count !== 1) return
+
+        const delivered = await deliverThresholdAlert(
+          wh,
+          pair.assetA.code,
+          pair.assetB.code,
+          currentPrice,
+          timestamp,
+        )
+
+        if (delivered) {
+          await prisma.webhook.update({
+            where: { id: wh.id },
+            data: { lastFiredAt: new Date(nowMs) },
+          })
+        }
+      })
+    )
   }
 
   return { pairsEvaluated, pairsSeeded }

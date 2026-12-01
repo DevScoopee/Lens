@@ -1,30 +1,41 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 
 /**
- * #775 — Price alerts are checked against the pair's price, not venue by venue.
+ * #775 — Price alerts are checked against the pair's aggregate price, not venue by venue.
  *
- * Before this, `setLastPrice` kept a previous price per `${venue}:${pair}` and
- * every adapter dispatched an alert from its own tick. One market move fired
- * one alert per venue; two pools of one pair on either side of the threshold
- * fired on every poll; a split market (one venue below, one above) fired
- * nothing; and the in-memory tracker lost any crossing that happened during a
- * restart.
- *
- * These tests drive the replacement — `evaluateAlertsOnce` in
- * `src/alerts/evaluator.ts` — against the aggregate price, a persisted
- * per-(pair, network) previous value, a dead band and a per-webhook cool-down.
+ * These tests drive `evaluateAlertsOnce` in `src/alerts/evaluator.ts` with a
+ * faithful in-memory simulation of the Postgres rows:
+ * - `alert_price_states` (last non-stale price per `(network, pairKey)`)
+ * - per-webhook `armed` / `lastFiredAt` state, updated with conditional
+ *   `updateMany` semantics so gradual climbs through the dead band still fire
+ *   once, multi-instance races cannot double-deliver, stale aggregates are
+ *   skipped, cool-downs start only on successful delivery, and two pairs with
+ *   the same codes and different issuers never cross-fire one webhook.
  */
+
+const ISSUER_A = 'GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5'
+const ISSUER_B = 'GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN'
 
 const mocks = vi.hoisted(() => ({
   prisma: {
-    webhook: { findMany: vi.fn() },
-    alertPriceState: { findUnique: vi.fn(), upsert: vi.fn() },
+    webhook: {
+      findMany: vi.fn(),
+      updateMany: vi.fn(),
+      update: vi.fn(),
+    },
+    alertPriceState: {
+      findMany: vi.fn(),
+      upsert: vi.fn(),
+    },
+    webhookDeliveryFailure: {
+      create: vi.fn(),
+      deleteMany: vi.fn(),
+    },
   },
-  getAggregatedPrice: vi.fn(),
+  getAggregatedAlertPrice: vi.fn(),
+  getPairsForNetwork: vi.fn(),
 }))
 
-// Only `prisma` is read by the code under test; the aggregate query and the
-// watched-pair registry are replaced so a pass is deterministic and offline.
 vi.mock('../db', () => ({ prisma: mocks.prisma }))
 
 // Pinned so the dead band / cool-down assertions do not depend on whatever
@@ -37,25 +48,43 @@ vi.mock('../config', () => ({
 }))
 
 vi.mock('../pairsRegistry', () => ({
-  getPairsForNetwork: () => [
-    {
-      pairKey: 'XLM-USD',
-      assetA: { code: 'XLM', issuer: null },
-      assetB: { code: 'USD', issuer: 'GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5' },
-    },
-  ],
+  getPairsForNetwork: mocks.getPairsForNetwork,
 }))
 
-vi.mock('../aggregator/vwap', () => ({ getAggregatedPrice: mocks.getAggregatedPrice }))
+vi.mock('../aggregator/vwap', () => ({
+  getAggregatedPrice: mocks.getAggregatedAlertPrice,
+  getAggregatedAlertPrice: mocks.getAggregatedAlertPrice,
+}))
 
 import { crossesThreshold } from '../alerts/threshold'
 import { evaluateAlertsOnce, startAlertEvaluator, stopAlertEvaluator } from '../alerts/evaluator'
-import { dispatchPriceUpdate, resetAlertCooldown } from '../webhookDispatcher'
 
 const TESTNET_URL = 'https://testnet.example.com/webhook'
 const MAINNET_URL = 'https://mainnet.example.com/webhook'
 
-function makeWebhook(overrides: Record<string, unknown> = {}) {
+const DEFAULT_PAIRS = [
+  {
+    pairKey: 'XLM-USD',
+    assetA: { code: 'XLM', issuer: null },
+    assetB: { code: 'USD', issuer: ISSUER_A },
+  },
+]
+
+interface MockWebhook {
+  id: string
+  network: string
+  url: string
+  assetA: string
+  assetB: string
+  threshold: number
+  direction: string
+  secret: string
+  armed: boolean | null
+  lastFiredAt: Date | null
+  createdAt: Date
+}
+
+function makeWebhook(overrides: Partial<MockWebhook> = {}): MockWebhook {
   return {
     id: 'wh-testnet',
     network: 'testnet',
@@ -65,12 +94,14 @@ function makeWebhook(overrides: Record<string, unknown> = {}) {
     threshold: 0.1,
     direction: 'above',
     secret: 'secret-testnet',
+    armed: true,
+    lastFiredAt: null,
     createdAt: new Date(),
     ...overrides,
   }
 }
 
-let webhooks: ReturnType<typeof makeWebhook>[]
+let webhooks: MockWebhook[]
 /** Stored `alert_price_states`, keyed `${network}:${pairKey}` — the DB is the only state. */
 let priceState: Map<string, string>
 
@@ -82,17 +113,24 @@ function primePriceState(network: string, pairKey: string, price: string): void 
   priceState.set(stateKey(network, pairKey), price)
 }
 
-/** The aggregate price the next evaluation sees. */
-function aggregateReturns(price: number): void {
-  mocks.getAggregatedPrice.mockResolvedValue({ price })
+function aggregateReturns(
+  price: number,
+  extra: Partial<{ stale: boolean; confidence: 'high' | 'medium' | 'low' | 'unknown' }> = {},
+): void {
+  mocks.getAggregatedAlertPrice.mockResolvedValue({
+    price,
+    stale: false,
+    confidence: 'high',
+    ...extra,
+  })
 }
 
 function aggregateSequence(...prices: number[]): void {
   const queue = [...prices]
-  mocks.getAggregatedPrice.mockImplementation(async () => {
+  mocks.getAggregatedAlertPrice.mockImplementation(async () => {
     const next = queue.shift()
     if (next === undefined) throw new Error('aggregate price sequence exhausted')
-    return { price: next }
+    return { price: next, stale: false, confidence: 'high' }
   })
 }
 
@@ -100,20 +138,57 @@ describe('#775 pair-level price alerts', () => {
   beforeEach(() => {
     vi.clearAllMocks()
     stopAlertEvaluator()
-    resetAlertCooldown()
 
+    mocks.getPairsForNetwork.mockReturnValue(DEFAULT_PAIRS)
     webhooks = [makeWebhook()]
     priceState = new Map()
 
     mocks.prisma.webhook.findMany.mockImplementation(async (args: any) => {
       const network = args?.where?.network
-      return webhooks.filter(wh => wh.network === network)
+      return webhooks.filter(wh => wh.network === network).map(wh => ({ ...wh }))
     })
 
-    mocks.prisma.alertPriceState.findUnique.mockImplementation(async (args: any) => {
-      const { network, pairKey } = args.where.network_pairKey
-      const price = priceState.get(stateKey(network, pairKey))
-      return price === undefined ? null : { price }
+    // Faithful simulation of the conditional SQL UPDATE on `webhooks`.
+    mocks.prisma.webhook.updateMany.mockImplementation(async (args: any) => {
+      const where = args?.where ?? {}
+      const data = args?.data ?? {}
+      const wh = webhooks.find(w => w.id === where.id)
+      if (!wh) return { count: 0 }
+
+      if ('armed' in where && wh.armed !== where.armed) return { count: 0 }
+
+      if (Array.isArray(where.OR)) {
+        const matchesCooldown = where.OR.some((clause: any) => {
+          if (clause.lastFiredAt === null) return wh.lastFiredAt === null
+          if (clause.lastFiredAt?.lte instanceof Date) {
+            return wh.lastFiredAt !== null && wh.lastFiredAt.getTime() <= clause.lastFiredAt.lte.getTime()
+          }
+          return false
+        })
+        if (!matchesCooldown) return { count: 0 }
+      }
+
+      if ('armed' in data) wh.armed = data.armed
+      if ('lastFiredAt' in data) wh.lastFiredAt = data.lastFiredAt
+      return { count: 1 }
+    })
+
+    mocks.prisma.webhook.update.mockImplementation(async (args: any) => {
+      const wh = webhooks.find(w => w.id === args?.where?.id)
+      if (!wh) throw new Error('Webhook not found')
+      Object.assign(wh, args.data)
+      return { ...wh }
+    })
+
+    mocks.prisma.alertPriceState.findMany.mockImplementation(async (args: any) => {
+      const network = args?.where?.network
+      const pairKeys: string[] = args?.where?.pairKey?.in ?? []
+      return pairKeys
+        .map(pairKey => {
+          const price = priceState.get(stateKey(network, pairKey))
+          return price === undefined ? null : { network, pairKey, price }
+        })
+        .filter((row): row is { network: string; pairKey: string; price: string } => row !== null)
     })
 
     mocks.prisma.alertPriceState.upsert.mockImplementation(async (args: any) => {
@@ -124,11 +199,13 @@ describe('#775 pair-level price alerts', () => {
       return {}
     })
 
+    mocks.prisma.webhookDeliveryFailure.create.mockResolvedValue({})
+    mocks.prisma.webhookDeliveryFailure.deleteMany.mockResolvedValue({})
+
     global.fetch = vi.fn().mockResolvedValue({ ok: true, status: 200 } as Response)
   })
 
   it('fires one alert per matching webhook for one aggregate crossing, however many venues reported it', async () => {
-    // Two subscribers to the same pair, one market move.
     webhooks = [makeWebhook({ id: 'wh-a' }), makeWebhook({ id: 'wh-b' })]
     primePriceState('testnet', 'XLM-USD', '0.08')
     aggregateReturns(0.11)
@@ -140,22 +217,46 @@ describe('#775 pair-level price alerts', () => {
 
     const [, opts] = (global.fetch as any).mock.calls[0]
     const payload = JSON.parse(opts.body)
-    // The body is unchanged and carries the aggregate price for the pair.
     expect(payload).toMatchObject({ assetA: 'XLM', assetB: 'USD', price: 0.11, threshold: 0.1, direction: 'above' })
-
-    // The new price is what the next pass compares against.
     expect(priceState.get(stateKey('testnet', 'XLM-USD'))).toBe('0.11')
+    expect(webhooks.every(w => w.armed === false && w.lastFiredAt !== null)).toBe(true)
 
-    // Staying above the threshold is not another crossing.
-    resetAlertCooldown()
+    // Staying above the threshold is not another crossing even if cool-down elapsed.
+    webhooks.forEach(w => { w.lastFiredAt = null })
     await evaluateAlertsOnce('testnet')
     expect(global.fetch).toHaveBeenCalledTimes(2)
   })
 
+  it('fires exactly once when the price climbs gradually through the dead band over several samples', async () => {
+    // Threshold 0.12 with 10 bps dead band => band is [0.11988, 0.12012].
+    // Gradual climb: 0.1195 (baseline) -> 0.1199 (inside band) -> 0.1201 (crosses) -> 0.13.
+    webhooks = [makeWebhook({ threshold: 0.12, armed: null })]
+    aggregateSequence(0.1195, 0.1199, 0.1201, 0.13)
+
+    // 1. First observation seeds state & arms webhook below the band without firing.
+    await evaluateAlertsOnce('testnet')
+    expect(global.fetch).not.toHaveBeenCalled()
+    expect(webhooks[0].armed).toBe(true)
+
+    // 2. Price steps into the dead band (0.1199): webhook MUST stay armed.
+    await evaluateAlertsOnce('testnet')
+    expect(global.fetch).not.toHaveBeenCalled()
+    expect(webhooks[0].armed).toBe(true)
+
+    // 3. Price crosses 0.12 (0.1201): fires exactly once and disarms.
+    await evaluateAlertsOnce('testnet')
+    expect(global.fetch).toHaveBeenCalledOnce()
+    expect(JSON.parse((global.fetch as any).mock.calls[0][1].body).price).toBe(0.1201)
+    expect(webhooks[0].armed).toBe(false)
+
+    // 4. Price keeps climbing to 0.13: stays disarmed, does not re-fire.
+    await evaluateAlertsOnce('testnet')
+    expect(global.fetch).toHaveBeenCalledOnce()
+    expect(webhooks[0].armed).toBe(false)
+  })
+
   it('does not fire on every poll for two pools sitting on either side of the threshold', async () => {
-    // Aggregate hovers around 0.12 while pool A is at 0.119 and pool B at
-    // 0.121. Under per-pool tracking every poll was a "fresh crossing".
-    webhooks = [makeWebhook({ threshold: 0.12 })]
+    webhooks = [makeWebhook({ threshold: 0.12, armed: false })]
     primePriceState('testnet', 'XLM-USD', '0.11995')
     aggregateSequence(0.12005, 0.11995, 0.12005, 0.11995)
 
@@ -164,28 +265,46 @@ describe('#775 pair-level price alerts', () => {
     }
 
     expect(global.fetch).not.toHaveBeenCalled()
+    expect(webhooks[0].armed).toBe(false)
   })
 
-  it('respects the dead band for a price hovering on the threshold, but still fires a real move', async () => {
-    webhooks = [makeWebhook({ threshold: 0.12 })]
-
-    // 0.1201 -> 0.1200 -> 0.1202: the previous price never left the band, so
-    // nothing re-arms and nothing fires.
+  it('re-arms only when price leaves the dead band on the far side, then fires on the next crossing', async () => {
+    webhooks = [makeWebhook({ threshold: 0.12, armed: false })]
     primePriceState('testnet', 'XLM-USD', '0.1201')
+
+    // 0.1200 -> 0.1202 -> 0.11999: never leaves [0.11988, 0.12012] on the far side.
     aggregateSequence(0.12, 0.1202, 0.119_99)
     for (let poll = 0; poll < 3; poll++) await evaluateAlertsOnce('testnet')
     expect(global.fetch).not.toHaveBeenCalled()
+    expect(webhooks[0].armed).toBe(false)
 
-    // A move from well below the line is still a crossing.
-    primePriceState('testnet', 'XLM-USD', '0.11')
+    // Drops well below the band (0.11 <= 0.11988): re-arms without firing.
+    aggregateReturns(0.11)
+    await evaluateAlertsOnce('testnet')
+    expect(global.fetch).not.toHaveBeenCalled()
+    expect(webhooks[0].armed).toBe(true)
+
+    // Crosses back above 0.12 -> fires once.
     aggregateReturns(0.13)
     await evaluateAlertsOnce('testnet')
     expect(global.fetch).toHaveBeenCalledOnce()
+    expect(webhooks[0].armed).toBe(false)
+  })
+
+  it('skips evaluation without advancing stored price or changing webhook state when aggregate is stale', async () => {
+    webhooks = [makeWebhook({ threshold: 0.12, armed: true })]
+    primePriceState('testnet', 'XLM-USD', '0.11')
+    aggregateReturns(0.13, { stale: true, confidence: 'low' })
+
+    await evaluateAlertsOnce('testnet')
+
+    expect(global.fetch).not.toHaveBeenCalled()
+    expect(priceState.get(stateKey('testnet', 'XLM-USD'))).toBe('0.11')
+    expect(webhooks[0].armed).toBe(true)
+    expect(webhooks[0].lastFiredAt).toBeNull()
   })
 
   it('only fires a split market when the aggregate price crosses', async () => {
-    // One venue below 0.12 and one above: no single venue crosses, and the
-    // aggregate stays at 0.118. Then the aggregate itself crosses.
     webhooks = [makeWebhook({ threshold: 0.12 })]
     primePriceState('testnet', 'XLM-USD', '0.118')
     aggregateSequence(0.118, 0.118)
@@ -199,32 +318,159 @@ describe('#775 pair-level price alerts', () => {
   })
 
   it('seeds the first observation without alerting, and a restart neither loses nor invents a crossing', async () => {
-    // First time this pair is evaluated on this network: baseline only.
+    webhooks = [makeWebhook({ armed: null })]
     aggregateReturns(0.11)
     const first = await evaluateAlertsOnce('testnet')
     expect(first).toEqual({ pairsEvaluated: 1, pairsSeeded: 1 })
     expect(global.fetch).not.toHaveBeenCalled()
     expect(priceState.get(stateKey('testnet', 'XLM-USD'))).toBe('0.11')
+    // Already above threshold on first observation -> initialized disarmed.
+    expect(webhooks[0].armed).toBe(false)
 
-    // Restart: the previous price is read back from the database, so the
-    // crossing that happened while the process was down is still delivered.
+    // Restart after price had been observed below threshold (armed persisted in DB):
+    // crossing that happened while down is still delivered.
     priceState.set(stateKey('testnet', 'XLM-USD'), '0.08')
-    resetAlertCooldown()
+    webhooks[0].armed = true
     aggregateReturns(0.11)
     await evaluateAlertsOnce('testnet')
     expect(global.fetch).toHaveBeenCalledOnce()
+    expect(webhooks[0].armed).toBe(false)
 
-    // And a restart with no stored state invents nothing.
+    // Restart with no stored state invents nothing.
     priceState.clear()
-    resetAlertCooldown()
+    webhooks[0].armed = null
+    webhooks[0].lastFiredAt = null
     await evaluateAlertsOnce('testnet')
     expect(global.fetch).toHaveBeenCalledOnce()
   })
 
+  it('prevents double delivery when two instances race on the conditional row update', async () => {
+    webhooks = [makeWebhook({ armed: true })]
+    primePriceState('testnet', 'XLM-USD', '0.08')
+    aggregateReturns(0.11)
+
+    // Simulate a concurrent instance having already claimed the row between
+    // findMany and updateMany (updateMany returns count: 0).
+    mocks.prisma.webhook.updateMany.mockResolvedValueOnce({ count: 0 })
+
+    await evaluateAlertsOnce('testnet')
+    expect(global.fetch).not.toHaveBeenCalled()
+    expect(mocks.prisma.webhook.update).not.toHaveBeenCalled()
+  })
+
+  it('does not start the cool-down on a failed delivery, and drops (not defers) a second crossing after a successful delivery', async () => {
+    vi.useFakeTimers()
+    try {
+      vi.setSystemTime(new Date('2026-12-01T12:00:00.000Z'))
+      webhooks = [makeWebhook({ threshold: 0.1, armed: true })]
+      primePriceState('testnet', 'XLM-USD', '0.08')
+
+      // 1. Failed delivery (400 client error -> no retries): disarms row, does NOT stamp lastFiredAt.
+      global.fetch = vi.fn().mockResolvedValueOnce({ ok: false, status: 400 } as Response)
+      aggregateReturns(0.11)
+      await evaluateAlertsOnce('testnet')
+      expect(global.fetch).toHaveBeenCalledTimes(1)
+      expect(webhooks[0].armed).toBe(false)
+      expect(webhooks[0].lastFiredAt).toBeNull()
+
+      // 2. Drops to far side (0.08) -> re-arms, then 30s later crosses 0.11 and succeeds.
+      // Because the prior attempt failed, cool-down did not suppress this crossing.
+      vi.advanceTimersByTime(30_000)
+      aggregateReturns(0.08)
+      await evaluateAlertsOnce('testnet')
+      expect(webhooks[0].armed).toBe(true)
+
+      global.fetch = vi.fn().mockResolvedValue({ ok: true, status: 200 } as Response)
+      vi.advanceTimersByTime(15_000)
+      aggregateReturns(0.11)
+      await evaluateAlertsOnce('testnet')
+      expect(global.fetch).toHaveBeenCalledTimes(1)
+      expect(webhooks[0].armed).toBe(false)
+      expect(webhooks[0].lastFiredAt).not.toBeNull()
+
+      // 3. Second real crossing inside 300s (at +100s) is DROPPED (disarmed without delivery).
+      vi.advanceTimersByTime(50_000)
+      aggregateReturns(0.08)
+      await evaluateAlertsOnce('testnet')
+      expect(webhooks[0].armed).toBe(true)
+
+      vi.advanceTimersByTime(50_000)
+      aggregateReturns(0.11)
+      await evaluateAlertsOnce('testnet')
+      expect(global.fetch).toHaveBeenCalledTimes(1)
+      expect(webhooks[0].armed).toBe(false)
+
+      // 4. Advancing past 300s while price stays at 0.11 does NOT deliver the dropped crossing.
+      vi.advanceTimersByTime(300_000)
+      await evaluateAlertsOnce('testnet')
+      expect(global.fetch).toHaveBeenCalledTimes(1)
+
+      // 5. Re-arming after cool-down expires allows the next real crossing to deliver.
+      aggregateReturns(0.08)
+      await evaluateAlertsOnce('testnet')
+      expect(webhooks[0].armed).toBe(true)
+      aggregateReturns(0.11)
+      await evaluateAlertsOnce('testnet')
+      expect(global.fetch).toHaveBeenCalledTimes(2)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('joins webhooks to pairs by issuer so two same-code pairs with different issuers do not cross-fire', async () => {
+    mocks.getPairsForNetwork.mockReturnValue([
+      {
+        pairKey: `USDC:${ISSUER_A}/XLM`,
+        assetA: { code: 'XLM', issuer: null },
+        assetB: { code: 'USDC', issuer: ISSUER_A },
+      },
+      {
+        pairKey: `USDC:${ISSUER_B}/XLM`,
+        assetA: { code: 'XLM', issuer: null },
+        assetB: { code: 'USDC', issuer: ISSUER_B },
+      },
+    ])
+
+    webhooks = [
+      makeWebhook({ id: 'wh-issuer-b', assetA: 'XLM', assetB: `USDC:${ISSUER_B}`, threshold: 0.1, armed: true }),
+      makeWebhook({ id: 'wh-bare-code', assetA: 'XLM', assetB: 'USDC', threshold: 0.1, armed: true }),
+    ]
+    primePriceState('testnet', `USDC:${ISSUER_A}/XLM`, '0.08')
+    primePriceState('testnet', `USDC:${ISSUER_B}/XLM`, '0.08')
+
+    // Issuer A crosses 0.10, Issuer B stays at 0.08:
+    // wh-bare-code binds only to the primary pair (Issuer A) -> fires once;
+    // wh-issuer-b does NOT fire on Issuer A.
+    mocks.getAggregatedAlertPrice.mockImplementation(async (pairKey: string) => ({
+      price: pairKey === `USDC:${ISSUER_A}/XLM` ? 0.11 : 0.08,
+      stale: false,
+      confidence: 'high',
+    }))
+
+    await evaluateAlertsOnce('testnet')
+    expect(global.fetch).toHaveBeenCalledTimes(1)
+    expect(webhooks.find(w => w.id === 'wh-bare-code')?.armed).toBe(false)
+    expect(webhooks.find(w => w.id === 'wh-issuer-b')?.armed).toBe(true)
+
+    // Now Issuer B crosses 0.10: only wh-issuer-b fires (wh-bare-code never binds to Issuer B).
+    webhooks.find(w => w.id === 'wh-bare-code')!.armed = true
+    webhooks.find(w => w.id === 'wh-bare-code')!.lastFiredAt = null
+    mocks.getAggregatedAlertPrice.mockImplementation(async (pairKey: string) => ({
+      price: pairKey === `USDC:${ISSUER_B}/XLM` ? 0.11 : 0.08,
+      stale: false,
+      confidence: 'high',
+    }))
+
+    await evaluateAlertsOnce('testnet')
+    expect(global.fetch).toHaveBeenCalledTimes(2)
+    expect(webhooks.find(w => w.id === 'wh-issuer-b')?.armed).toBe(false)
+    expect(webhooks.find(w => w.id === 'wh-bare-code')?.armed).toBe(true)
+  })
+
   it('evaluates testnet and mainnet separately', async () => {
     webhooks = [
-      makeWebhook({ id: 'wh-testnet' }),
-      makeWebhook({ id: 'wh-mainnet', network: 'mainnet', url: MAINNET_URL }),
+      makeWebhook({ id: 'wh-testnet', armed: true }),
+      makeWebhook({ id: 'wh-mainnet', network: 'mainnet', url: MAINNET_URL, armed: false }),
     ]
     primePriceState('testnet', 'XLM-USD', '0.08')
     primePriceState('mainnet', 'XLM-USD', '0.11')
@@ -235,21 +481,24 @@ describe('#775 pair-level price alerts', () => {
     expect(global.fetch).toHaveBeenCalledOnce()
     expect((global.fetch as any).mock.calls[0][0]).toBe(TESTNET_URL)
 
-    // Mainnet already sits at 0.11: no crossing from testnet's 0.08, and its
-    // own stored price is untouched by the testnet pass.
+    // Mainnet webhook is disarmed at 0.11 -> no crossing and stored price stays 0.11.
     await evaluateAlertsOnce('mainnet')
     expect(global.fetch).toHaveBeenCalledOnce()
     expect(priceState.get(stateKey('mainnet', 'XLM-USD'))).toBe('0.11')
 
-    // A mainnet move fires only the mainnet webhook.
-    primePriceState('mainnet', 'XLM-USD', '0.08')
+    // Dropping to 0.08 re-arms mainnet webhook, then moving to 0.11 fires only mainnet.
+    aggregateReturns(0.08)
+    await evaluateAlertsOnce('mainnet')
+    expect(webhooks.find(w => w.id === 'wh-mainnet')?.armed).toBe(true)
+
+    aggregateReturns(0.11)
     await evaluateAlertsOnce('mainnet')
     expect(global.fetch).toHaveBeenCalledTimes(2)
     expect((global.fetch as any).mock.calls[1][0]).toBe(MAINNET_URL)
   })
 
   it('fires "below" webhooks on a downward crossing', async () => {
-    webhooks = [makeWebhook({ direction: 'below', threshold: 0.1 })]
+    webhooks = [makeWebhook({ direction: 'below', threshold: 0.1, armed: true })]
     primePriceState('testnet', 'XLM-USD', '0.13')
     aggregateReturns(0.09)
 
@@ -265,25 +514,25 @@ describe('#775 pair-level price alerts', () => {
 
     const result = await evaluateAlertsOnce('testnet')
     expect(result).toEqual({ pairsEvaluated: 0, pairsSeeded: 0 })
-    expect(mocks.getAggregatedPrice).not.toHaveBeenCalled()
+    expect(mocks.getAggregatedAlertPrice).not.toHaveBeenCalled()
   })
 
   it('evaluates on a timer and stops cleanly', async () => {
     vi.useFakeTimers()
     try {
-      webhooks = [makeWebhook({ threshold: 0.12 })]
+      webhooks = [makeWebhook({ threshold: 0.12, armed: true })]
       primePriceState('testnet', 'XLM-USD', '0.1')
       aggregateReturns(0.1)
 
       startAlertEvaluator('testnet', 1_000)
-      startAlertEvaluator('testnet', 1_000) // idempotent: no second timer
+      startAlertEvaluator('testnet', 1_000)
 
       await vi.advanceTimersByTimeAsync(1_000)
-      expect(mocks.getAggregatedPrice).toHaveBeenCalledTimes(1)
+      expect(mocks.getAggregatedAlertPrice).toHaveBeenCalledTimes(1)
 
       stopAlertEvaluator()
       await vi.advanceTimersByTimeAsync(5_000)
-      expect(mocks.getAggregatedPrice).toHaveBeenCalledTimes(1)
+      expect(mocks.getAggregatedAlertPrice).toHaveBeenCalledTimes(1)
     } finally {
       stopAlertEvaluator()
       vi.useRealTimers()
@@ -293,7 +542,6 @@ describe('#775 pair-level price alerts', () => {
 
 describe('#775 dead band in crossesThreshold', () => {
   it('re-arms only after the price has left the band', () => {
-    // 10 bps of 0.12 is 0.00012, so the band is [0.11988, 0.12012].
     const above = { threshold: 0.12, direction: 'above' }
     expect(crossesThreshold(above, 0.11995, 0.121)).toBe(true)
     expect(crossesThreshold(above, 0.11995, 0.121, { deadBandBps: 10 })).toBe(false)
@@ -305,25 +553,7 @@ describe('#775 dead band in crossesThreshold', () => {
   })
 
   it('scales the band with the threshold rather than using an absolute offset', () => {
-    // 10 bps of 60,000 is 60, so 59,950 is still inside the band.
     expect(crossesThreshold({ threshold: 60_000, direction: 'above' }, 59_950, 60_100, { deadBandBps: 10 })).toBe(false)
     expect(crossesThreshold({ threshold: 60_000, direction: 'above' }, 59_900, 60_100, { deadBandBps: 10 })).toBe(true)
-  })
-})
-
-describe('#775 per-webhook cool-down', () => {
-  it('delivers a repeated crossing once inside the cool-down, and again after it is cleared', async () => {
-    webhooks = [makeWebhook()]
-    const update = { assetA: 'XLM', assetB: 'USD', previousPrice: 0.09, currentPrice: 0.11, network: 'testnet' as const }
-
-    await dispatchPriceUpdate(update)
-    expect(global.fetch).toHaveBeenCalledOnce()
-
-    await dispatchPriceUpdate(update)
-    expect(global.fetch).toHaveBeenCalledOnce()
-
-    resetAlertCooldown()
-    await dispatchPriceUpdate(update)
-    expect(global.fetch).toHaveBeenCalledTimes(2)
   })
 })

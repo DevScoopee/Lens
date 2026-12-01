@@ -351,21 +351,8 @@ export async function getAggregatedPrice(
     : (lastTrade ? Math.max(1, sources) : 0)
   const newestInputObservedAt = lastTrade ? new Date(lastTrade).toISOString() : null
 
-  const staleThreshold = options?.staleThresholdSeconds
-    ?? (config as any).pricing?.staleThresholdSeconds
-    ?? parseInt(process.env.PRICE_STALE_THRESHOLD_SECONDS ?? process.env.STALENESS_BOUND_SECONDS ?? '300', 10)
-
-  let confidence: 'high' | 'medium' | 'low' | 'unknown' = 'unknown'
-  if (lastTradeAgeSeconds === null) {
-    confidence = 'unknown'
-  } else if (lastTradeAgeSeconds < HIGH_CONFIDENCE_MAX_AGE_SECONDS && sources > 1 && volume24h > 0) {
-    confidence = 'high'
-  } else if (lastTradeAgeSeconds < MEDIUM_CONFIDENCE_MAX_AGE_SECONDS) {
-    confidence = 'medium'
-  } else {
-    confidence = 'low'
-  }
-
+  const staleThreshold = resolveStaleThreshold(options?.staleThresholdSeconds)
+  const confidence = computeConfidence(lastTradeAgeSeconds, sources, volume24h)
   const stale = lastTradeAgeSeconds !== null && lastTradeAgeSeconds >= staleThreshold
 
   const isString = options?.decimalFormat === 'string'
@@ -417,6 +404,103 @@ export async function getAggregatedPrice(
     inputCount,
     stalenessThresholdSeconds: staleThreshold,
     stale,
+  }
+}
+
+function resolveStaleThreshold(override?: number): number {
+  return (
+    override
+    ?? (config as any).pricing?.staleThresholdSeconds
+    ?? parseInt(process.env.PRICE_STALE_THRESHOLD_SECONDS ?? process.env.STALENESS_BOUND_SECONDS ?? '300', 10)
+  )
+}
+
+function computeConfidence(
+  lastTradeAgeSeconds: number | null,
+  sources: number,
+  volume24h: number,
+): 'high' | 'medium' | 'low' | 'unknown' {
+  if (lastTradeAgeSeconds === null) return 'unknown'
+  if (lastTradeAgeSeconds < HIGH_CONFIDENCE_MAX_AGE_SECONDS && sources > 1 && volume24h > 0) return 'high'
+  if (lastTradeAgeSeconds < MEDIUM_CONFIDENCE_MAX_AGE_SECONDS) return 'medium'
+  return 'low'
+}
+
+export interface AggregatedAlertPrice {
+  price: number
+  stale: boolean
+  confidence: 'high' | 'medium' | 'low' | 'unknown'
+}
+
+/**
+ * Lightweight aggregate read for the alert evaluator (#775): returns the same
+ * `price` (1h VWAP -> 24h VWAP -> AMM spot), `stale` and `confidence` as
+ * `getAggregatedPrice` in a single database round-trip instead of ten.
+ */
+export async function getAggregatedAlertPrice(
+  pairKey: string,
+  network: NetworkName,
+  options?: { staleThresholdSeconds?: number },
+): Promise<AggregatedAlertPrice> {
+  const result = await pgPool.query(
+    `WITH recent AS (
+       SELECT price::numeric AS price,
+              base_volume::numeric AS base_volume,
+              COALESCE(pool_id, 'sdex') AS source_key,
+              COALESCE(observed_at, timestamp) AS obs_at
+       FROM price_points
+       WHERE pair_key = $1
+         AND network = $2
+         AND COALESCE(observed_at, timestamp) > NOW() - INTERVAL '1440 minutes'
+     )
+     SELECT
+       COALESCE(
+         SUM(price * base_volume) FILTER (WHERE obs_at > NOW() - INTERVAL '60 minutes')
+         / NULLIF(SUM(base_volume) FILTER (WHERE obs_at > NOW() - INTERVAL '60 minutes'), 0),
+         0
+       ) AS vwap_1h,
+       COALESCE(
+         SUM(price * base_volume) / NULLIF(SUM(base_volume), 0),
+         0
+       ) AS vwap_24h,
+       COALESCE(SUM(base_volume), 0) AS volume_24h,
+       COUNT(DISTINCT source_key) FILTER (WHERE obs_at > NOW() - INTERVAL '60 minutes') AS sources_1h,
+       (
+         SELECT MAX(timestamp)
+         FROM price_points
+         WHERE pair_key = $1 AND network = $2
+       ) AS last_trade,
+       (
+         SELECT AVG(spot_price::numeric)
+         FROM (
+           SELECT DISTINCT ON (ps.pool_id) ps.spot_price
+           FROM pool_snapshots ps
+           WHERE ps.network = $2
+             AND ps.pool_id IN (
+               SELECT DISTINCT pool_id FROM price_points
+               WHERE pair_key = $1 AND network = $2 AND source = 'AMM' AND pool_id IS NOT NULL
+             )
+           ORDER BY ps.pool_id, ps.timestamp DESC
+         ) latest
+       ) AS amm_price
+     FROM recent`,
+    [pairKey, network],
+  )
+
+  const row = result.rows[0] ?? {}
+  const vwap1h = parseFloat(String(row.vwap_1h ?? '0'))
+  const vwap24h = parseFloat(String(row.vwap_24h ?? '0'))
+  const ammPrice = parseFloat(String(row.amm_price ?? '0'))
+  const volume24h = parseFloat(String(row.volume_24h ?? '0'))
+  const sources = parseInt(String(row.sources_1h ?? '0'), 10)
+  const lastTrade = row.last_trade
+  const lastTradeAgeSeconds = lastTrade ? Math.floor((Date.now() - new Date(lastTrade).getTime()) / 1000) : null
+  const staleThreshold = resolveStaleThreshold(options?.staleThresholdSeconds)
+
+  return {
+    price: vwap1h || vwap24h || ammPrice || 0,
+    stale: lastTradeAgeSeconds !== null && lastTradeAgeSeconds >= staleThreshold,
+    confidence: computeConfidence(lastTradeAgeSeconds, sources, volume24h),
   }
 }
 

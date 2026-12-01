@@ -62,7 +62,7 @@ export async function deliverJsonWithRetries(
   secret: string,
   attempt = 1,
   firstAttemptAt = new Date(),
-): Promise<void> {
+): Promise<boolean> {
   const payload = JSON.stringify(body)
   const signature = signPayload(payload, secret)
 
@@ -88,15 +88,15 @@ export async function deliverJsonWithRetries(
       : 'network'
     await recordPermanentFailure({ url, payload, attempt, category: failureCategory, firstAttemptAt })
     log.warn({ endpoint: safeEndpoint(url), attempt, category: failureCategory, err }, 'webhook delivery failed after retries')
-    return
+    return false
   }
 
-  if (res.ok) return
+  if (res.ok) return true
 
   if (res.status >= 400 && res.status < 500) {
     await recordPermanentFailure({ url, payload, attempt, status: res.status, category: 'http_4xx', firstAttemptAt })
     log.warn({ endpoint: safeEndpoint(url), status: res.status }, 'webhook client error; not retrying')
-    return
+    return false
   }
 
   if (attempt < 3) {
@@ -106,4 +106,5 @@ export async function deliverJsonWithRetries(
 
   await recordPermanentFailure({ url, payload, attempt, status: res.status, category: 'http_5xx', firstAttemptAt })
   log.warn({ endpoint: safeEndpoint(url), attempt, status: res.status }, 'webhook delivery failed after retries')
+  return false
 }

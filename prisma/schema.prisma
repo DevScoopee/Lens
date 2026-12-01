@@ -335,15 +335,17 @@ model SettlementAttempt {
 }
 
 model Webhook {
-  id        String   @id @default(uuid())
-  network   String   @default("testnet")
-  url       String
-  assetA    String   @map("asset_a")
-  assetB    String   @map("asset_b")
-  threshold Float
-  direction String
-  secret    String
-  createdAt DateTime @default(now()) @map("created_at")
+  id          String    @id @default(uuid())
+  network     String    @default("testnet")
+  url         String
+  assetA      String    @map("asset_a")
+  assetB      String    @map("asset_b")
+  threshold   Float
+  direction   String
+  secret      String
+  armed       Boolean?
+  lastFiredAt DateTime? @map("last_fired_at")
+  createdAt   DateTime  @default(now()) @map("created_at")
 
   @@index([network, assetA, assetB])
   @@map("webhooks")
