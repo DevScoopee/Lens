@@ -216,7 +216,7 @@
             "name": "window",
             "in": "query",
             "required": false,
-            "description": "Historical lookback window in hours (default 24)",
+            "description": "Historical lookback window in hours (default 24). When the server prunes old pool snapshots, the window is capped at that retention period; the response's `window` field reports the window actually used.",
             "schema": {
               "type": "string",
               "default": 24
@@ -754,8 +754,10 @@
             "name": "amount",
             "in": "query",
             "required": false,
+            "description": "Positive finite decimal trade size (e.g. `1000` or `250.5`). Trailing junk (`100abc`), non-finite values (`Infinity`, `1e999`), zero, and negatives are rejected with `400 invalid_parameter`.",
             "schema": {
               "type": "number",
+              "exclusiveMinimum": 0,
               "default": 1000
             }
           },
@@ -782,8 +784,14 @@
               }
             }
           },
+          "400": {
+            "description": "Invalid amount parameter"
+          },
           "402": {
             "$ref": "#/components/responses/PaymentRequired"
+          },
+          "404": {
+            "description": "Pair not watched"
           },
           "429": {
             "$ref": "#/components/responses/TooManyRequests"
@@ -799,7 +807,7 @@
         "x-category": "Core Pricing & Trade Execution",
         "operationId": "getFiatPrice",
         "summary": "Convert asset price to fiat currency with NGN support (#290)",
-        "description": "Converts the asset USD price to a supported fiat currency using a dated static reference rate table (overridable via FIAT_RATES_JSON). Exposes rateTimestamp, rateAgeSeconds, stale, supportedCurrencies, and fiatRatesAsOf so callers can inspect rate freshness.",
+        "description": "Converts the asset USD price to a supported fiat currency using a dated static reference rate table (overridable via FIAT_RATES_JSON). Exposes rateTimestamp, rateAgeSeconds, stale, supportedCurrencies, and fiatRatesAsOf so callers can inspect rate freshness. The USD leg is priced from a watched pair against a dollar stablecoin (USDC or USD), named in `pair`; an asset with no such pair returns 404 (`unknown_pair`) and a price-database failure returns 503 (`upstream_unavailable`) — no price is ever fabricated. A dollar stablecoin itself sits at the peg (source `stablecoin_peg`) with no observed price timestamp, so `priceAgeSeconds` is null for it.",
         "security": [],
         "parameters": [
           {
@@ -837,6 +845,9 @@
                     "priceInFiat",
                     "baseUsdPrice",
                     "fiatPerUsd",
+                    "pair",
+                    "priceTimestamp",
+                    "priceAgeSeconds",
                     "crossLegs",
                     "supportedCurrencies",
                     "fiatRatesAsOf",
@@ -856,10 +867,27 @@
                       "type": "number"
                     },
                     "baseUsdPrice": {
-                      "type": "number"
+                      "type": "number",
+                      "description": "Price of one unit of the asset in USD, taken from the named dollar pair (`pair`) in the correct direction, or 1.0 for a dollar stablecoin at its peg. Never a hard-coded fallback."
                     },
                     "fiatPerUsd": {
                       "type": "number"
+                    },
+                    "pair": {
+                      "type": "string",
+                      "nullable": true,
+                      "description": "The dollar-stablecoin pair the USD leg was priced from (e.g. XLM/USDC), or null when the asset is itself a dollar stablecoin."
+                    },
+                    "priceTimestamp": {
+                      "type": "string",
+                      "format": "date-time",
+                      "nullable": true,
+                      "description": "Timestamp of the newest price point used for the USD leg, or null for a dollar stablecoin at its peg (the peg is a convention, not an observation)."
+                    },
+                    "priceAgeSeconds": {
+                      "type": "integer",
+                      "nullable": true,
+                      "description": "Age in seconds of the price used for the USD leg."
                     },
                     "crossLegs": {
                       "type": "array",
@@ -877,6 +905,10 @@
                           },
                           "source": {
                             "type": "string"
+                          },
+                          "pair": {
+                            "type": "string",
+                            "nullable": true
                           },
                           "asOf": {
                             "type": "string",
@@ -919,8 +951,14 @@
           "400": {
             "description": "Invalid parameters"
           },
+          "404": {
+            "description": "No dollar price exists for the asset (code `unknown_pair`): Lens has no watched pair for it against a dollar stablecoin. No price is returned."
+          },
           "429": {
             "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "description": "The price database failed (code `upstream_unavailable`). No price is returned."
           }
         }
       }
@@ -1285,6 +1323,23 @@
               "maximum": 5000,
               "default": 500
             }
+          },
+          {
+            "$ref": "#/components/parameters/DecimalFormatHeader"
+          },
+          {
+            "name": "decimals",
+            "in": "query",
+            "required": false,
+            "description": "Decimal formatting. Set to `string` for exact decimal strings.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "number",
+                "string"
+              ],
+              "default": "number"
+            }
           }
         ],
         "responses": {
@@ -1333,19 +1388,54 @@
                             "format": "date-time"
                           },
                           "open": {
-                            "type": "number"
+                            "oneOf": [
+                              {
+                                "type": "number"
+                              },
+                              {
+                                "type": "string"
+                              }
+                            ]
                           },
                           "high": {
-                            "type": "number"
+                            "oneOf": [
+                              {
+                                "type": "number"
+                              },
+                              {
+                                "type": "string"
+                              }
+                            ]
                           },
                           "low": {
-                            "type": "number"
+                            "oneOf": [
+                              {
+                                "type": "number"
+                              },
+                              {
+                                "type": "string"
+                              }
+                            ]
                           },
                           "close": {
-                            "type": "number"
+                            "oneOf": [
+                              {
+                                "type": "number"
+                              },
+                              {
+                                "type": "string"
+                              }
+                            ]
                           },
                           "volume": {
-                            "type": "number"
+                            "oneOf": [
+                              {
+                                "type": "number"
+                              },
+                              {
+                                "type": "string"
+                              }
+                            ]
                           }
                         }
                       }
@@ -1472,6 +1562,23 @@
           },
           {
             "$ref": "#/components/parameters/NetworkQuery"
+          },
+          {
+            "$ref": "#/components/parameters/DecimalFormatHeader"
+          },
+          {
+            "name": "decimals",
+            "in": "query",
+            "required": false,
+            "description": "Decimal formatting. Set to `string` for exact decimal strings.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "number",
+                "string"
+              ],
+              "default": "number"
+            }
           }
         ],
         "responses": {
@@ -1561,10 +1668,24 @@
                             "format": "date-time"
                           },
                           "price": {
-                            "type": "number"
+                            "oneOf": [
+                              {
+                                "type": "number"
+                              },
+                              {
+                                "type": "string"
+                              }
+                            ]
                           },
                           "volume": {
-                            "type": "number"
+                            "oneOf": [
+                              {
+                                "type": "number"
+                              },
+                              {
+                                "type": "string"
+                              }
+                            ]
                           }
                         }
                       }
@@ -1775,8 +1896,10 @@
             "name": "amount",
             "in": "query",
             "required": false,
+            "description": "Positive finite decimal trade size (e.g. `1000` or `250.5`). Trailing junk (`100abc`), non-finite values (`Infinity`, `1e999`), zero, and negatives are rejected with `400 invalid_parameter`.",
             "schema": {
               "type": "number",
+              "exclusiveMinimum": 0,
               "default": 1000
             }
           },
@@ -2040,12 +2163,11 @@
             "name": "sampleInterval",
             "in": "query",
             "required": false,
-            "description": "Sampling grid width in seconds.",
+            "description": "Optional fixed sampling grid width in seconds (omit for continuous event-time weighting).",
             "schema": {
               "type": "integer",
               "minimum": 1,
-              "maximum": 3600,
-              "default": 60
+              "maximum": 3600
             }
           },
           {
@@ -3727,6 +3849,9 @@
           "400": {
             "description": "Invalid webhook definition"
           },
+          "404": {
+            "description": "Pair not watched"
+          },
           "429": {
             "$ref": "#/components/responses/TooManyRequests"
           }
@@ -5399,6 +5524,8 @@
             ]
           },
           "priceChange24h": {
+            "nullable": true,
+            "description": "24-hour percentage change vs a reference price observed 24 to 26 hours ago, or null when no price was observed in that range.",
             "oneOf": [
               {
                 "type": "number"
@@ -6257,7 +6384,9 @@
             "type": "integer"
           },
           "sampleIntervalSeconds": {
-            "type": "integer"
+            "type": "integer",
+            "nullable": true,
+            "description": "Requested fixed sampling interval in seconds, or null when using continuous event-time weighting."
           },
           "startTime": {
             "type": "string",
@@ -8227,7 +8356,12 @@
         "type": "object",
         "required": [
           "id",
-          "secret"
+          "secret",
+          "assetA",
+          "assetB",
+          "network",
+          "threshold",
+          "direction"
         ],
         "additionalProperties": false,
         "properties": {
@@ -8236,6 +8370,29 @@
           },
           "secret": {
             "type": "string"
+          },
+          "assetA": {
+            "type": "string"
+          },
+          "assetB": {
+            "type": "string"
+          },
+          "network": {
+            "type": "string",
+            "enum": [
+              "testnet",
+              "mainnet"
+            ]
+          },
+          "threshold": {
+            "type": "number"
+          },
+          "direction": {
+            "type": "string",
+            "enum": [
+              "above",
+              "below"
+            ]
           }
         }
       },

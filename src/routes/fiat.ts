@@ -3,6 +3,8 @@ import { activeNetwork } from '../config'
 import { pgPool } from '../db'
 import { apiError } from '../errors'
 import { createLogger } from '../logger'
+import { parseAssetRef, usdPriceOf } from '../pricing/usdPrice'
+import { normalizeAssetCode } from './tvl'
 
 const log = createLogger('routes:fiat')
 
@@ -121,16 +123,17 @@ export function resolveFiatRateTable(rawJson: string | undefined = process.env.F
   }
 }
 
-/** Default USD fallback price when no pool/trade is indexed yet */
-const FALLBACK_USD_PRICES: Record<string, number> = {
-  XLM: 0.125,
-  USDC: 1.0,
-  EURC: 1.08,
-  YXLM: 0.126,
-  AQUA: 0.0012,
-  BTC: 65000.0,
-  ETH: 3500.0,
-}
+/**
+ * Lookback window for the dollar leg, in minutes: 24 hours.
+ *
+ * `usdPriceOf` defaults to a 5-minute window for its fresher consumers
+ * (oracle comparison); this endpoint has always quoted a 24h VWAP, so the
+ * window is passed explicitly to keep that behaviour. What changed in the
+ * move to the shared helper is *which* pair prices the asset — the helper
+ * picks it from configuration (issuer-aware, deterministic) instead of this
+ * route running its own code-only, highest-volume SQL.
+ */
+const FIAT_USD_PRICE_WINDOW_MINUTES = 1440
 
 export async function registerFiatRoutes(app: FastifyInstance) {
   const rateTable = resolveFiatRateTable()
@@ -140,7 +143,7 @@ export async function registerFiatRoutes(app: FastifyInstance) {
     Params: { asset: string }
     Querystring: { currency?: string }
   }>('/price/:asset/fiat', { config: { public: true } }, async (req, reply) => {
-    const asset = req.params.asset.toUpperCase()
+    const asset = normalizeAssetCode(req.params.asset)
     const currencyStr = (req.query.currency ?? 'USD').toUpperCase()
 
     if (!Object.prototype.hasOwnProperty.call(rateTable.rates, currencyStr)) {
@@ -152,37 +155,81 @@ export async function registerFiatRoutes(app: FastifyInstance) {
     }
     const network = req.network ?? activeNetwork
 
-    // Fetch base USD price for asset
-    let baseUsdPrice: number | null = null
+    // Price the dollar leg with the shared helper (`src/pricing/usdPrice.ts`)
+    // — the same code the oracle comparison uses — instead of a private
+    // lookup: the helper resolves the asset issuer-aware from configuration,
+    // refuses ambiguous bare codes, and picks the watched USD-peg pair
+    // deterministically. The raw parameter goes through `parseAssetRef`
+    // exactly as the helper's other consumers pass it; a bare `native` is
+    // spelled `XLM` first because that is the form the helper understands
+    // (`XLM:native` parses natively). Malformed input falls back to the
+    // bare-code ref, mirroring `oracleComparison`, and resolves to unknown.
+    const rawAsset = req.params.asset.trim()
+    const ref = parseAssetRef(rawAsset.toLowerCase() === 'native' ? 'XLM' : rawAsset) ?? { code: asset }
 
+    let usd: Awaited<ReturnType<typeof usdPriceOf>>
     try {
-      const dbRes = await pgPool.query(
-        `SELECT
-           COALESCE(SUM(price::numeric * base_volume::numeric), 0)
-             / NULLIF(SUM(base_volume::numeric), 0) AS vwap
-         FROM price_points
-         WHERE (asset_a = $1 OR asset_b = $1)
-           AND network = $2
-           AND timestamp > NOW() - INTERVAL '24 hours'
-         GROUP BY pair_key
-         LIMIT 1`,
-        [asset, network]
-      )
-      if (dbRes.rows[0]?.vwap) {
-        baseUsdPrice = parseFloat(dbRes.rows[0].vwap)
-      }
+      usd = await usdPriceOf(ref, network, FIAT_USD_PRICE_WINDOW_MINUTES)
     } catch {
-      // DB offline or query failure — use fallback
+      // The database failed: that is an upstream problem, not a missing
+      // price, and it must never be papered over with an invented number.
+      return reply
+        .status(503)
+        .send(apiError('upstream_unavailable', 'Price database unavailable'))
     }
 
-    if (baseUsdPrice === null || isNaN(baseUsdPrice) || baseUsdPrice <= 0) {
-      baseUsdPrice = FALLBACK_USD_PRICES[asset] ?? 0.125
+    let baseUsdPrice: number | null = null
+    let usdPair: string | null = null
+    let usdSource: string | null = null
+    let priceTimestamp: string | null = null
+
+    // `usdPriceOf` keeps the exact Postgres numeric as a decimal string;
+    // this response shape is numeric, so narrow once here at the edge.
+    const helperPrice = usd.price != null ? parseFloat(usd.price) : NaN
+    if (usd.status === 'unknown' || !Number.isFinite(helperPrice) || helperPrice <= 0) {
+      return reply
+        .status(404)
+        .send(apiError('unknown_pair', `No dollar price available for ${asset}: no watched pair against a configured USD peg`))
+    }
+
+    if (usd.status === 'pegged') {
+      // The asset is itself a configured dollar peg: it sits at the peg
+      // price, no pair is involved, and the source says exactly that.
+      //
+      // The peg is a convention, not an observation, so it carries no price
+      // timestamp: `priceAgeSeconds` stays null instead of claiming age 0
+      // for a price nobody just observed — a depeg must not read as fresh.
+      // The helper's pegged path never touches the database, but a depeg
+      // would be invisible exactly when the price database is down, so the
+      // peg is only served while the database answers, matching the 503
+      // above.
+      try {
+        await pgPool.query('SELECT 1')
+      } catch {
+        return reply
+          .status(503)
+          .send(apiError('upstream_unavailable', 'Price database unavailable'))
+      }
+      baseUsdPrice = helperPrice
+      usdSource = 'stablecoin_peg'
+    } else {
+      baseUsdPrice = helperPrice
+      usdPair = usd.pair
+      // The source names the venue that actually produced the price points
+      // when exactly one did. A VWAP blended from several venues is a Lens
+      // computation, so it names that instead of crediting one venue.
+      usdSource = usd.venues.length === 1 ? usd.venues[0] : 'lens_vwap'
+      priceTimestamp = usd.lastSeen
     }
 
     const fiatPerUsd = rateTable.rates[currencyStr]
     const priceInFiat = parseFloat((baseUsdPrice * fiatPerUsd).toFixed(4))
     const rateAgeSeconds = Math.max(0, Math.round((Date.now() - rateTable.asOfMs) / 1000))
     const isStale = rateAgeSeconds > FIAT_STALE_THRESHOLD_SECONDS
+    const priceAgeSeconds =
+      priceTimestamp != null
+        ? Math.max(0, Math.round((Date.now() - new Date(priceTimestamp).getTime()) / 1000))
+        : null
 
     return {
       asset,
@@ -190,12 +237,16 @@ export async function registerFiatRoutes(app: FastifyInstance) {
       priceInFiat,
       baseUsdPrice,
       fiatPerUsd,
+      pair: usdPair,
+      priceTimestamp,
+      priceAgeSeconds,
       crossLegs: [
         {
           from: asset,
           to: 'USD',
           rate: baseUsdPrice,
-          source: 'lens_vwap',
+          source: usdSource,
+          pair: usdPair,
         },
         {
           from: 'USD',

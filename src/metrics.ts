@@ -116,13 +116,13 @@ export const price_requests_total = new Counter({
 export const active_subscriptions = new Gauge({
   name: 'active_subscriptions',
   help: 'Currently active GraphQL priceUpdated subscriptions, by pair',
-  // Deliberately the only label. `pair` is what the subscriber asked for, so
-  // the distribution across pairs is visible; `network` stays out because the
-  // gauge would double the series for the same routing decision (#373).
-  // Unlike the ws_* metrics in ws/fanout.ts this label is subscriber-supplied
-  // and theoretically unbounded — a client can mint one series per distinct
-  // pair string. Guarded in practice: only registered deployments accept
-  // subscriptions, and a pair that is not watched never receives data.
+  // Deliberately the only label. `pair` is the stored pair key the
+  // subscription resolved to, so the distribution across pairs is visible;
+  // `network` stays out because the gauge would double the series for the
+  // same routing decision (#373). The priceUpdated resolver validates the
+  // subscriber's pair against the watched pairs and labels the gauge only
+  // with the stored key, so — like the ws_* metrics in ws/fanout.ts — the
+  // series are bounded by configuration, not by what clients send.
   labelNames: ['pair'],
   registers: [register]
 })
@@ -430,6 +430,33 @@ let _poolMetricsUpdater: (() => void) | null = null
 export function setPoolMetricsUpdater(updater: () => void) {
   _poolMetricsUpdater = updater
 }
+
+// MCP metrics
+// All label sets are closed to prevent high-cardinality label explosion.
+// `tool` is restricted to known tool names ('bazaar_search', 'paid_call', 'lens_price', 'lens_list_pairs', 'lens_get_pools', 'lens_screen_pairs', 'payment_budget') or 'unknown'.
+// `outcome` is 'success' or 'error'.
+// `code` is restricted to MCP_ERROR_CODES values.
+export const mcp_tool_calls_total = new Counter({
+  name: 'mcp_tool_calls_total',
+  help: 'Total number of MCP tool calls served, by tool name and outcome',
+  labelNames: ['tool', 'outcome'],
+  registers: [register]
+})
+
+export const mcp_tool_duration_seconds = new Histogram({
+  name: 'mcp_tool_duration_seconds',
+  help: 'Duration of MCP tool calls in seconds, by tool name',
+  labelNames: ['tool'],
+  buckets: [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10],
+  registers: [register]
+})
+
+export const mcp_errors_total = new Counter({
+  name: 'mcp_errors_total',
+  help: 'Total number of MCP tool errors, by error code',
+  labelNames: ['code'],
+  registers: [register]
+})
 
 export async function getMetrics() {
   if (_poolMetricsUpdater) {

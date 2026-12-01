@@ -207,7 +207,7 @@ export interface paths {
         };
         /**
          * Convert asset price to fiat currency with NGN support (#290)
-         * @description Converts the asset USD price to a supported fiat currency using a dated static reference rate table (overridable via FIAT_RATES_JSON). Exposes rateTimestamp, rateAgeSeconds, stale, supportedCurrencies, and fiatRatesAsOf so callers can inspect rate freshness.
+         * @description Converts the asset USD price to a supported fiat currency using a dated static reference rate table (overridable via FIAT_RATES_JSON). Exposes rateTimestamp, rateAgeSeconds, stale, supportedCurrencies, and fiatRatesAsOf so callers can inspect rate freshness. The USD leg is priced from a watched pair against a dollar stablecoin (USDC or USD), named in `pair`; an asset with no such pair returns 404 (`unknown_pair`) and a price-database failure returns 503 (`upstream_unavailable`) — no price is ever fabricated. A dollar stablecoin itself sits at the peg (source `stablecoin_peg`) with no observed price timestamp, so `priceAgeSeconds` is null for it.
          */
         get: operations["getFiatPrice"];
         put?: never;
@@ -1220,7 +1220,8 @@ export interface components {
             vwap5m?: number | string;
             vwap1h?: number | string;
             vwap24h?: number | string;
-            priceChange24h?: number | string;
+            /** @description 24-hour percentage change vs a reference price observed 24 to 26 hours ago, or null when no price was observed in that range. */
+            priceChange24h?: (number | string) | null;
             /** Format: date-time */
             lastUpdated?: string;
             sources?: number;
@@ -1400,7 +1401,8 @@ export interface components {
             network: "testnet" | "mainnet";
             twap: number | string;
             windowMinutes: number;
-            sampleIntervalSeconds: number;
+            /** @description Requested fixed sampling interval in seconds, or null when using continuous event-time weighting. */
+            sampleIntervalSeconds: number | null;
             /** Format: date-time */
             startTime: string;
             /** Format: date-time */
@@ -1963,6 +1965,13 @@ export interface components {
         WebhookCreatedResponse: {
             id: string;
             secret: string;
+            assetA: string;
+            assetB: string;
+            /** @enum {string} */
+            network: "testnet" | "mainnet";
+            threshold: number;
+            /** @enum {string} */
+            direction: "above" | "below";
         };
         UsageResponse: {
             keyId: string;
@@ -2344,7 +2353,7 @@ export interface operations {
                 network?: components["parameters"]["NetworkQuery"];
                 /** @description Return historical time series of TVL when true */
                 history?: boolean;
-                /** @description Historical lookback window in hours (default 24) */
+                /** @description Historical lookback window in hours (default 24). When the server prunes old pool snapshots, the window is capped at that retention period; the response's `window` field reports the window actually used. */
                 window?: string;
             };
             header?: never;
@@ -2622,6 +2631,7 @@ export interface operations {
     getBestRoute: {
         parameters: {
             query?: {
+                /** @description Positive finite decimal trade size (e.g. `1000` or `250.5`). Trailing junk (`100abc`), non-finite values (`Infinity`, `1e999`), zero, and negatives are rejected with `400 invalid_parameter`. */
                 amount?: number;
                 /** @description Stellar network to answer for — `testnet` or `mainnet`. Defaults to this instance's configured `STELLAR_NETWORK`. An unrecognised value is rejected with 400. DB-backed reads are currently served from whichever network this instance indexes, even when another is requested. */
                 network?: components["parameters"]["NetworkQuery"];
@@ -2650,7 +2660,21 @@ export interface operations {
                     "application/json": components["schemas"]["RouteInfo"];
                 };
             };
+            /** @description Invalid amount parameter */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             402: components["responses"]["PaymentRequired"];
+            /** @description Pair not watched */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             429: components["responses"]["TooManyRequests"];
         };
     };
@@ -2679,13 +2703,24 @@ export interface operations {
                         asset: string;
                         currency: string;
                         priceInFiat: number;
+                        /** @description Price of one unit of the asset in USD, taken from the named dollar pair (`pair`) in the correct direction, or 1.0 for a dollar stablecoin at its peg. Never a hard-coded fallback. */
                         baseUsdPrice: number;
                         fiatPerUsd: number;
+                        /** @description The dollar-stablecoin pair the USD leg was priced from (e.g. XLM/USDC), or null when the asset is itself a dollar stablecoin. */
+                        pair: string | null;
+                        /**
+                         * Format: date-time
+                         * @description Timestamp of the newest price point used for the USD leg, or null for a dollar stablecoin at its peg (the peg is a convention, not an observation).
+                         */
+                        priceTimestamp: string | null;
+                        /** @description Age in seconds of the price used for the USD leg. */
+                        priceAgeSeconds: number | null;
                         crossLegs: {
                             from?: string;
                             to?: string;
                             rate?: number;
                             source?: string;
+                            pair?: string | null;
                             /** Format: date-time */
                             asOf?: string;
                         }[];
@@ -2708,7 +2743,21 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description No dollar price exists for the asset (code `unknown_pair`): Lens has no watched pair for it against a dollar stablecoin. No price is returned. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             429: components["responses"]["TooManyRequests"];
+            /** @description The price database failed (code `upstream_unavailable`). No price is returned. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     getPriceHistory: {
@@ -2844,8 +2893,13 @@ export interface operations {
                 cursor?: components["parameters"]["CursorQuery"];
                 /** @description Page size. Out-of-range values are clamped into [1, 5000]. */
                 limit?: number;
+                /** @description Decimal formatting. Set to `string` for exact decimal strings. */
+                decimals?: "number" | "string";
             };
-            header?: never;
+            header?: {
+                /** @description Formatting for decimal quantities (prices, volumes, reserves). Set to `string` to serialize high-precision `Decimal(36,18)` quantities as exact strings, preventing IEEE-754 floating-point precision loss. Defaults to `number`. Can also be negotiated via `Accept: application/json; decimals=strings` or query parameter `?decimals=strings`. */
+                "X-Decimal-Format"?: components["parameters"]["DecimalFormatHeader"];
+            };
             path: {
                 /** @example XLM */
                 assetA: string;
@@ -2873,11 +2927,11 @@ export interface operations {
                         candles: {
                             /** Format: date-time */
                             time?: string;
-                            open?: number;
-                            high?: number;
-                            low?: number;
-                            close?: number;
-                            volume?: number;
+                            open?: number | string;
+                            high?: number | string;
+                            low?: number | string;
+                            close?: number | string;
+                            volume?: number | string;
                         }[];
                         nextCursor: string | null;
                         hasMore: boolean;
@@ -2915,8 +2969,13 @@ export interface operations {
                 limit?: number;
                 /** @description Stellar network to answer for — `testnet` or `mainnet`. Defaults to this instance's configured `STELLAR_NETWORK`. An unrecognised value is rejected with 400. DB-backed reads are currently served from whichever network this instance indexes, even when another is requested. */
                 network?: components["parameters"]["NetworkQuery"];
+                /** @description Decimal formatting. Set to `string` for exact decimal strings. */
+                decimals?: "number" | "string";
             };
-            header?: never;
+            header?: {
+                /** @description Formatting for decimal quantities (prices, volumes, reserves). Set to `string` to serialize high-precision `Decimal(36,18)` quantities as exact strings, preventing IEEE-754 floating-point precision loss. Defaults to `number`. Can also be negotiated via `Accept: application/json; decimals=strings` or query parameter `?decimals=strings`. */
+                "X-Decimal-Format"?: components["parameters"]["DecimalFormatHeader"];
+            };
             path?: never;
             cookie?: never;
         };
@@ -2949,8 +3008,8 @@ export interface operations {
                         points: {
                             /** Format: date-time */
                             ts?: string;
-                            price?: number;
-                            volume?: number;
+                            price?: number | string;
+                            volume?: number | string;
                         }[];
                         nextCursor: string | null;
                         hasMore: boolean;
@@ -3067,6 +3126,7 @@ export interface operations {
     getDepth: {
         parameters: {
             query?: {
+                /** @description Positive finite decimal trade size (e.g. `1000` or `250.5`). Trailing junk (`100abc`), non-finite values (`Infinity`, `1e999`), zero, and negatives are rejected with `400 invalid_parameter`. */
                 amount?: number;
                 /** @description Stellar network to answer for — `testnet` or `mainnet`. Defaults to this instance's configured `STELLAR_NETWORK`. An unrecognised value is rejected with 400. DB-backed reads are currently served from whichever network this instance indexes, even when another is requested. */
                 network?: components["parameters"]["NetworkQuery"];
@@ -3224,7 +3284,7 @@ export interface operations {
             query?: {
                 /** @description Lookback window in minutes. */
                 window?: number;
-                /** @description Sampling grid width in seconds. */
+                /** @description Optional fixed sampling grid width in seconds (omit for continuous event-time weighting). */
                 sampleInterval?: number;
                 method?: "iqr" | "modified_zscore";
                 /** @description Max age in seconds before the price is marked stale (overrides default staleness bound). */
@@ -4171,6 +4231,13 @@ export interface operations {
             };
             /** @description Invalid webhook definition */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Pair not watched */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };
