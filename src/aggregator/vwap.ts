@@ -522,10 +522,24 @@ export async function getAggregatedPrice(
   const newestInputObservedAt = lastTrade ? new Date(lastTrade).toISOString() : null
 
   const staleThreshold = resolveStaleThreshold(options?.staleThresholdSeconds)
-  const confidence = computeConfidence(lastTradeAgeSeconds, sources, volume24h)
-  const stale = lastTradeAgeSeconds !== null && lastTradeAgeSeconds >= staleThreshold
 
   const isString = options?.decimalFormat === 'string'
+  const guardStr = (r: VwapDetailedResult) => (r.num > 0 && !r.stale ? r.raw : '0')
+  const guardNum = (r: VwapDetailedResult) => (r.num > 0 && !r.stale ? r.num : 0)
+
+  const stringPrice = (vwap1h.num > 0 && !vwap1h.stale ? vwap1h.raw : null)
+    ?? (vwap24h.num > 0 && !vwap24h.stale ? vwap24h.raw : null)
+    ?? (ammPrice > 0 ? ammPriceRaw : null)
+    ?? '0'
+
+  const numericPrice = (vwap1h.num > 0 && !vwap1h.stale ? vwap1h.num : 0)
+    || (vwap24h.num > 0 && !vwap24h.stale ? vwap24h.num : 0)
+    || ammPrice
+    || 0
+
+  const confidence = computeConfidence(lastTradeAgeSeconds, sources, volume24h)
+  const isStaleByTime = lastTradeAgeSeconds !== null && lastTradeAgeSeconds >= staleThreshold
+  const stale = isStaleByTime || vwap1h.stale === true
 
   if (isString) {
     return {
@@ -607,6 +621,15 @@ export async function getAggregatedAlertPrice(
   network: NetworkName,
   options?: { staleThresholdSeconds?: number },
 ): Promise<AggregatedAlertPrice> {
+  const onChainSources = getOnChainSources()
+  const failedSet = new Set(getFailedSources(network, pairKey))
+  const healthyOnChainSources = onChainSources.filter(s => !failedSet.has(s))
+
+  if (healthyOnChainSources.length === 0) {
+    return { price: 0, stale: true, confidence: 'unknown' }
+  }
+
+  const includeAmm = !failedSet.has('AMM')
   const result = await pgPool.query(
     `WITH recent AS (
        SELECT price::numeric AS price,
@@ -616,6 +639,7 @@ export async function getAggregatedAlertPrice(
        FROM price_points
        WHERE pair_key = $1
          AND network = $2
+         AND source = ANY($3)
          AND COALESCE(observed_at, timestamp) > NOW() - INTERVAL '1440 minutes'
      )
      SELECT
@@ -633,9 +657,9 @@ export async function getAggregatedAlertPrice(
        (
          SELECT MAX(timestamp)
          FROM price_points
-         WHERE pair_key = $1 AND network = $2
+         WHERE pair_key = $1 AND network = $2 AND source = ANY($3)
        ) AS last_trade,
-       (
+       CASE WHEN $4 THEN (
          SELECT AVG(spot_price::numeric)
          FROM (
            SELECT DISTINCT ON (ps.pool_id) ps.spot_price
@@ -647,9 +671,9 @@ export async function getAggregatedAlertPrice(
              )
            ORDER BY ps.pool_id, ps.timestamp DESC
          ) latest
-       ) AS amm_price
+       ) ELSE NULL END AS amm_price
      FROM recent`,
-    [pairKey, network],
+    [pairKey, network, healthyOnChainSources, includeAmm],
   )
 
   const row = result.rows[0] ?? {}

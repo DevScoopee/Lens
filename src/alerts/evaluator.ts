@@ -31,7 +31,7 @@
 
 import { prisma } from '../db'
 import { activeNetwork, config, type NetworkName } from '../config'
-import { getPairsForNetwork } from '../pairsRegistry'
+import { getActivePairs } from '../pairsRegistry'
 import { getAggregatedAlertPrice } from '../aggregator/vwap'
 import { createLogger } from '../logger'
 import { deliverThresholdAlert } from '../webhookDispatcher'
@@ -112,7 +112,7 @@ export async function evaluateAlertsOnce(
 
   if (webhooks.length === 0) return { pairsEvaluated: 0, pairsSeeded: 0 }
 
-  const watchedPairs = getPairsForNetwork(network)
+  const watchedPairs = getActivePairs(network)
   const grouped = new Map<string, { pair: WatchedPair; webhooks: typeof webhooks }>()
 
   for (const wh of webhooks) {

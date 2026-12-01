@@ -37,7 +37,7 @@ vi.mock('../db', () => ({
 }))
 
 vi.mock('../pairsRegistry', () => ({
-  getPairsForNetwork: () => [
+  getActivePairs: () => [
     {
       pairKey: 'XLM-USD',
       assetA: { code: 'XLM', issuer: null },

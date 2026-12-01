@@ -33,7 +33,7 @@ const mocks = vi.hoisted(() => ({
     },
   },
   getAggregatedAlertPrice: vi.fn(),
-  getPairsForNetwork: vi.fn(),
+  getActivePairs: vi.fn(),
 }))
 
 vi.mock('../db', () => ({ prisma: mocks.prisma }))
@@ -48,7 +48,7 @@ vi.mock('../config', () => ({
 }))
 
 vi.mock('../pairsRegistry', () => ({
-  getPairsForNetwork: mocks.getPairsForNetwork,
+  getActivePairs: mocks.getActivePairs,
 }))
 
 vi.mock('../aggregator/vwap', () => ({
@@ -139,7 +139,7 @@ describe('#775 pair-level price alerts', () => {
     vi.clearAllMocks()
     stopAlertEvaluator()
 
-    mocks.getPairsForNetwork.mockReturnValue(DEFAULT_PAIRS)
+    mocks.getActivePairs.mockReturnValue(DEFAULT_PAIRS)
     webhooks = [makeWebhook()]
     priceState = new Map()
 
@@ -418,7 +418,7 @@ describe('#775 pair-level price alerts', () => {
   })
 
   it('joins webhooks to pairs by issuer so two same-code pairs with different issuers do not cross-fire', async () => {
-    mocks.getPairsForNetwork.mockReturnValue([
+    mocks.getActivePairs.mockReturnValue([
       {
         pairKey: `USDC:${ISSUER_A}/XLM`,
         assetA: { code: 'XLM', issuer: null },
