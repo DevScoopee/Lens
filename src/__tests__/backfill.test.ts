@@ -138,6 +138,9 @@ const { mockPrisma, mockPgPool, mockUpsertPricePoints, storedGaps, storedPoints 
     const inserted: any[] = []
     const duplicate: any[] = []
     for (const p of points) {
+      const observedAt = p.observedAt ?? p.timestamp ?? new Date()
+      const sourceTime = p.sourceTime !== undefined ? p.sourceTime : null
+      const timestamp = p.timestamp ?? observedAt
       const res = await mockPrisma.pricePoint.createMany({
         data: [
           {
@@ -152,7 +155,9 @@ const { mockPrisma, mockPgPool, mockUpsertPricePoints, storedGaps, storedPoints 
             baseVolume: p.baseVolume,
             counterVolume: p.counterVolume,
             ledger: p.ledger,
-            timestamp: p.timestamp,
+            timestamp,
+            observedAt,
+            sourceTime,
             eventId: p.eventId ?? null,
           },
         ],

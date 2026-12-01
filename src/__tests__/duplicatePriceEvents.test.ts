@@ -9,14 +9,14 @@ const { fakeTable, mockQuery } = vi.hoisted(() => {
       return Promise.resolve({ rows: [], rowCount: 0 })
     }
     const inserted: { id: string }[] = []
-    for (let i = 0; i < values.length / 13; i++) {
-      const base = i * 13
+    for (let i = 0; i < values.length / 15; i++) {
+      const base = i * 15
       const row = {
         id: values[base],
         network: values[base + 1],
         source: values[base + 5],
         timestamp: new Date(values[base + 11] as string),
-        eventId: values[base + 12],
+        eventId: values[base + 14],
       }
       const clash = table.some(
         r =>

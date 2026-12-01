@@ -219,7 +219,7 @@ describe('ingestPool', () => {
   it('publishes one update for an unchanged pool polled ten times', async () => {
     const mockFetch = vi.fn().mockResolvedValue([10_000_000n, 2_000_000n])
 
-    await ingestPool(mockPoolEntry, mockPair as any, mockFetch, 'mainnet')
+    await ingestPool(mockPoolEntry, mockPair as any, mockFetch, 'mainnet', fetchTokenDecimals)
     expect(publishPriceUpdate).toHaveBeenCalledTimes(1)
 
     // The same reserve state re-derives the same identity, so every later poll
@@ -230,7 +230,7 @@ describe('ingestPool', () => {
       quarantined: [],
     }))
     for (let poll = 0; poll < 9; poll++) {
-      await ingestPool(mockPoolEntry, mockPair as any, mockFetch, 'mainnet')
+      await ingestPool(mockPoolEntry, mockPair as any, mockFetch, 'mainnet', fetchTokenDecimals)
     }
 
     expect(publishPriceUpdate).toHaveBeenCalledTimes(1)

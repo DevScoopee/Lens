@@ -29,7 +29,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest'
 
 const { fakeTable, mockQuery } = vi.hoisted(() => {
   const table: any[] = []
-  const COLUMNS = 13
+  const COLUMNS = 15
 
   /** Emulates one INSERT ... ON CONFLICT DO NOTHING RETURNING id statement. */
   const query = vi.fn((sql: string, values?: unknown[]) => {
@@ -53,7 +53,9 @@ const { fakeTable, mockQuery } = vi.hoisted(() => {
         counterVolume: values[base + 9],
         ledger: values[base + 10],
         timestamp: new Date(values[base + 11] as string),
-        eventId: values[base + 12],
+        observedAt: new Date(values[base + 12] as string),
+        sourceTime: values[base + 13] ? new Date(values[base + 13] as string) : null,
+        eventId: values[base + 14],
       }
 
       const pkClash = table.some(

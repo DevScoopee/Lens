@@ -35,7 +35,7 @@ vi.mock('pg', () => ({
       if (!/^\s*INSERT INTO price_points/i.test(sql) || !values) {
         return Promise.resolve({ rows: [], rowCount: 0 })
       }
-      const COLUMNS = 13
+      const COLUMNS = 15
       const inserted: { id: string }[] = []
       for (let i = 0; i < values.length / COLUMNS; i++) {
         const base = i * COLUMNS
@@ -52,7 +52,7 @@ vi.mock('pg', () => ({
           counterVolume: values[base + 9],
           ledger: values[base + 10] as number,
           timestamp: new Date(values[base + 11] as string),
-          eventId: (values[base + 12] as string | null) ?? null,
+          eventId: (values[base + 14] as string | null) ?? null,
         }
         const exists = storedPricePoints.some(
           p =>

@@ -255,7 +255,7 @@ export interface PricePointWriteResult {
 
 type ResolvedPricePoint = PricePointWrite & { eventId: string }
 
-const PRICE_POINT_COLUMNS = 13
+const PRICE_POINT_COLUMNS = 15
 
 /** Prices outside the configured bounds are never offered to the database. */
 export function isPlausiblePrice(price: number): boolean {
@@ -340,6 +340,9 @@ export async function upsertPricePoints(
   const values: unknown[] = []
   const tuples = accepted.map((point, i) => {
     const start = i * PRICE_POINT_COLUMNS + 1
+    const observedAt = point.observedAt ?? point.timestamp ?? new Date()
+    const sourceTime = point.sourceTime !== undefined ? point.sourceTime : null
+    const timestamp = point.timestamp ?? observedAt
     values.push(
       ids[i],
       network,
@@ -352,17 +355,19 @@ export async function upsertPricePoints(
       point.baseVolume,
       point.counterVolume,
       point.ledger,
-      point.timestamp ?? point.observedAt ?? new Date(),
+      timestamp,
+      observedAt,
+      sourceTime,
       point.eventId,
     )
-    return `($${start}, $${start + 1}, $${start + 2}, $${start + 3}, $${start + 4}, $${start + 5}, $${start + 6}, $${start + 7}, $${start + 8}, $${start + 9}, $${start + 10}, $${start + 11}, $${start + 12})`
+    return `($${start}, $${start + 1}, $${start + 2}, $${start + 3}, $${start + 4}, $${start + 5}, $${start + 6}, $${start + 7}, $${start + 8}, $${start + 9}, $${start + 10}, $${start + 11}, $${start + 12}, $${start + 13}, $${start + 14})`
   })
 
   // One statement keeps the batch atomic: no partial write followed by a
   // second lookup that could observe a different database state.
   const result = await pgPool.query<{ id: string }>(
     `INSERT INTO price_points
-       (id, network, asset_a, asset_b, pair_key, source, pool_id, price, base_volume, counter_volume, ledger, timestamp, event_id)
+       (id, network, asset_a, asset_b, pair_key, source, pool_id, price, base_volume, counter_volume, ledger, timestamp, observed_at, source_time, event_id)
      VALUES ${tuples.join(', ')}
      ON CONFLICT (network, source, event_id) DO NOTHING
      RETURNING id`,
