@@ -257,6 +257,13 @@ export const snapshot_retention_path = new Gauge({
   registers: [register],
 })
 
+export const schema_missing_entities = new Gauge({
+  name: 'schema_missing_entities',
+  help: 'Number of missing database tables and columns detected by schema verification',
+  labelNames: ['kind'],
+  registers: [register],
+})
+
 // Background job metrics (#696). Every worker in src/jobs/ records its runs
 // through runJob() in src/jobs/jobMetrics.ts, for the queue path and for the
 // in-process fallback timers in src/index.ts alike, so a failed run is

@@ -6,7 +6,7 @@ Lens uses PostgreSQL accessed through Prisma (`prisma/schema.prisma`) and raw `p
 
 Every early Lens database was initialized with `prisma db push` and therefore carried the live tables without a `_prisma_migrations` history. Lens now uses committed SQL migrations under `prisma/migrations/` executed at boot by `applyMigrations()` in `src/db/migrate.ts` (which adopts pre-existing `db push` baselines once via `prisma migrate resolve` before running `prisma migrate deploy`); see [database-migrations.md](./database-migrations.md) for the full workflow and operator procedures.
 
-At startup, `verifyDatabaseSchema()` and `assertSchemaValid()` in `src/db/schemaVerify.ts` query `information_schema.tables` and `information_schema.columns` once against `EXPECTED_SCHEMA` (`price_points`, `pool_snapshots`, `price_aggregates`, `price_snapshots`, `indexer_state`), throwing `DatabaseSchemaMismatchError` immediately if any required table or column is missing.
+At startup, `verifyDatabaseSchema()` and `assertSchemaValid()` in `src/db/schemaVerify.ts` derive `EXPECTED_SCHEMA` from Prisma's model metadata (`Prisma.dmmf.datamodel.models`) and query `information_schema.tables` and `information_schema.columns` once across all 17 tables and their columns. Missing parts of the five core tables (`price_points`, `pool_snapshots`, `price_aggregates`, `price_snapshots`, `indexer_state`) throw `DatabaseSchemaMismatchError` immediately to stop startup; missing non-core tables or columns are logged with their names without stopping startup, recorded in the `schema_missing_entities` Prometheus gauge, and exposed in `/status` via `getCachedSchemaVerification()` (while `/ready` checks `indexer_state` directly via `to_regclass`).
 
 ## Table Inventory
 
