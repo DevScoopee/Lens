@@ -1,4 +1,4 @@
-import { pgPool } from '../db'
+import { longRunningDb } from '../db'
 import { activeNetwork, type NetworkName } from '../config'
 import { getEnabledNetworks } from '../network/enabledNetworks'
 import { createLogger } from '../logger'
@@ -167,11 +167,11 @@ export async function pruneOldPoolSnapshots(
   let cursor = ''
 
   while (true) {
-    const result = await pgPool.query<{ pruned: number | string; last_pool_id: string | null }>(
+    const result = await longRunningDb.query(
       PRUNE_BATCH_SQL,
       [network, retentionDays, batchSize, cursor]
     )
-    const row = result.rows[0]
+    const row = result.rows[0] as { pruned?: number | string; last_pool_id?: string | null } | undefined
     const pruned = Number(row?.pruned ?? 0)
     if (pruned === 0) break
 

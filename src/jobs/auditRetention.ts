@@ -1,5 +1,5 @@
 import { Queue, Worker } from 'bullmq'
-import { pgPool } from '../db'
+import { longRunningDb } from '../db'
 import { activeNetwork, type NetworkName } from '../config'
 import { getEnabledNetworks } from '../network/enabledNetworks'
 import { createLogger } from '../logger'
@@ -265,7 +265,7 @@ export async function pruneAuditTable(
 
   // The pairs that actually have expired rows, so pairs with nothing to
   // prune cost no delete at all. Ordered for deterministic progress logs.
-  const pairResult = await pgPool.query(
+  const pairResult = await longRunningDb.query(
     `SELECT DISTINCT pair_key
      FROM ${config.table}
      WHERE network = $1 AND ${config.timeColumn} < NOW() - ($2 || ' days')::interval
@@ -289,7 +289,7 @@ export async function pruneAuditTable(
       if (batchNumber > 0 && batchPauseMs > 0) {
         await sleep(batchPauseMs)
       }
-      const result = await pgPool.query(
+      const result = await longRunningDb.query(
         `WITH batch AS (
            SELECT ctid
            FROM ${config.table}

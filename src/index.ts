@@ -9,7 +9,7 @@ import { config, getNetworkConfig, type NetworkName } from './config'
 import { getEnabledNetworks } from './network/enabledNetworks'
 import { createLogger } from './logger'
 import { redis } from './redis'
-import { checkDatabaseReachable, pgPool } from './db'
+import { connectAndReportTimeLimits, pgPool } from './db'
 import { assertSchemaValid } from './db/schemaVerify'
 import { applyMigrations } from './db/migrate'
 import { buildApp } from './app'
@@ -77,8 +77,10 @@ async function main() {
     log.warn({ err }, 'redis unavailable, continuing without cache')
   }
 
+  // Throws if Postgres is unreachable (fatal, as before). Reading back the
+  // session time limits only ever warns — see connectAndReportTimeLimits.
   try {
-    await checkDatabaseReachable()
+    await connectAndReportTimeLimits()
   } catch (err) {
     log.error({ err }, 'postgresql unreachable')
     throw err
