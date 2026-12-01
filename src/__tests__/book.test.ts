@@ -123,4 +123,23 @@ describe('aggregated order book', () => {
       bids: [],
     })
   })
+
+  it('rejects a malformed issuer or invalid asset code with 400 invalid_parameter', async () => {
+    const badIssuer = await app.inject({ method: 'GET', url: '/book/USDC:notanissuer/XLM' })
+    expect(badIssuer.statusCode).toBe(400)
+    expect(badIssuer.json()).toMatchObject({
+      code: 'invalid_parameter',
+      error: expect.stringMatching(/issuer/i),
+    })
+
+    const badCode = await app.inject({ method: 'GET', url: `/book/TOOLONGASSETCODE:${ISSUER}/XLM` })
+    expect(badCode.statusCode).toBe(400)
+    expect(badCode.json()).toMatchObject({
+      code: 'invalid_parameter',
+      error: expect.stringMatching(/asset code/i),
+    })
+
+    expect(mockOrderbook).not.toHaveBeenCalled()
+    expect(pgPool.query).not.toHaveBeenCalled()
+  })
 })

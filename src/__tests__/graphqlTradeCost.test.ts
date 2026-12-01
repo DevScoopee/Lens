@@ -381,6 +381,19 @@ describe('GraphQL trade-cost queries (#683)', () => {
       expect(missingIssuer.errors[0].extensions.code).toBe('INVALID_INPUT')
       expect(missingIssuer.errors[0].extensions.field).toBe('assetB')
       expect(missingIssuer.errors[0].message).toMatch(/issuer/i)
+
+      const restBadIssuer = await restApp.inject({
+        method: 'GET',
+        url: '/book/USDC:notanissuer/XLM',
+      })
+      expect(restBadIssuer.statusCode).toBe(400)
+      const restBadIssuerBody = restBadIssuer.json() as any
+      expect(restBadIssuerBody.code).toBe('invalid_parameter')
+
+      const badIssuer = await post(app, `{ book(assetA: "USDC:notanissuer", assetB: "XLM") { status } }`)
+      expect(badIssuer.errors[0].extensions.code).toBe('INVALID_INPUT')
+      expect(badIssuer.errors[0].extensions.field).toBe('assetA')
+      expect(badIssuer.errors[0].message).toBe(restBadIssuerBody.error)
     })
   })
 

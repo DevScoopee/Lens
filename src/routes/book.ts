@@ -149,7 +149,12 @@ function parseAsset(raw: string, field: string): ParsedAsset {
     throw new BookInputError('Non-native assets must include their issuer (CODE:ISSUER)', field)
   }
 
-  const horizon = new Asset(code, issuer)
+  let horizon: Asset
+  try {
+    horizon = new Asset(code, issuer)
+  } catch (err) {
+    throw new BookInputError(err instanceof Error ? err.message : 'Invalid asset', field)
+  }
   return { code, issuer, canonical: `${code}:${issuer}`, horizon }
 }
 
