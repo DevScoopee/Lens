@@ -28,11 +28,7 @@ import { parsePositiveAmount } from '../utils/amounts'
 import { parseLimit } from '../pagination'
 
 import { apiError } from '../errors'
-import { findPair } from './pairLookup'
-
-function makePairKey(a: string, b: string): string {
-  return [a, b].sort().join('/')
-}
+import { findWatchedPair } from '../utils/watchedPair'
 
 export const HISTORY_DEFAULT_LIMIT = 100
 export const HISTORY_MAX_LIMIT = 1000

@@ -1506,6 +1506,7 @@ export async function registerGraphQL(app: FastifyInstance, uiOptions: GraphQLUi
     // than weakening the operation-aware validation policy.
     cache: false,
     validationRules: ({ operationName }) => [
+      ...(introspectionEnabled ? [] : [NoIntrospectionFieldsRule]),
       ...queryDepthValidationRules(maxQueryDepth, operationName),
       // Aliases do not add depth, so the trade-cost queries need their own
       // bound on how many times one document may select them.
