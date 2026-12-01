@@ -9,6 +9,7 @@ const { mockQuery } = vi.hoisted(() => ({ mockQuery: vi.fn() }))
 vi.mock('../db', () => ({
   prisma: {},
   pgPool: { query: mockQuery },
+  longRunningDb: { query: mockQuery },
 }))
 
 const { retentionLogger } = vi.hoisted(() => ({

@@ -151,6 +151,18 @@ export const statusResponseSchema = {
         },
       },
     },
+    schema: {
+      type: ['object', 'null'],
+      required: ['valid', 'coreValid', 'missingTableCount', 'missingColumnCount', 'checkedAt'],
+      additionalProperties: false,
+      properties: {
+        valid: { type: 'boolean' },
+        coreValid: { type: 'boolean' },
+        missingTableCount: { type: 'integer' },
+        missingColumnCount: { type: 'integer' },
+        checkedAt: { type: 'string' },
+      },
+    },
   },
 } as const
 

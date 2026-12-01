@@ -5,6 +5,7 @@ const { mockQuery } = vi.hoisted(() => ({ mockQuery: vi.fn() }))
 vi.mock('../db', () => ({
   prisma: {},
   pgPool: { query: mockQuery },
+  longRunningDb: { query: mockQuery },
 }))
 
 // bullmq pulls in ioredis at import time; stub it so the unit under test loads
