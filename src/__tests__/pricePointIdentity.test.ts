@@ -228,7 +228,7 @@ describe('replaying a batch never stores the same trade twice (#237)', () => {
     expect(fakeTable.length).toBe(2)
   })
 
-  it('writes each batch in a single INSERT ... ON CONFLICT DO NOTHING RETURNING id statement', async () => {
+  it('passes skipDuplicates so the batch degrades to ON CONFLICT DO NOTHING', async () => {
     await upsertPricePoints([point(), point({ eventId: 'another-id' })], 'testnet')
 
     const insertCalls = mockQuery.mock.calls.filter(([sql]) => /^\s*INSERT INTO price_points/i.test(sql))
