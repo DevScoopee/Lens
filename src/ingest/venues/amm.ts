@@ -261,6 +261,13 @@ export async function ingestPoolTrades(
       }
     })
 
+    // Cycle-deadline checkpoint (#351), ahead of the write SEQUENCE: the page
+    // upsert and the cursor advance below commit together, so a cycle
+    // abandoned here skips both — never one without the other. The page is
+    // re-read from the same cursor next cycle and upsertPricePoints dedupes
+    // on conflict, so dropping out early costs nothing but a refetch.
+    if (signal?.aborted) return
+
     const { inserted } = await upsertPricePoints(points, network)
 
     // A replayed page still means Horizon answered; only inserted rows are new

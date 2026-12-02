@@ -39,6 +39,13 @@ vi.mock('pg', () => ({
     query(sql: string, values?: unknown[]) {
       return mockQuery(sql, values)
     }
+    connect() {
+      return Promise.resolve({
+        query: (sql: string, values?: unknown[]) => mockQuery(sql, values),
+        release: () => {},
+        on: () => {},
+      })
+    }
     on() {
       return this
     }
@@ -47,6 +54,11 @@ vi.mock('pg', () => ({
 
 vi.mock('@prisma/client', () => ({
   PrismaClient: class FakePrismaClient {},
+  Prisma: {
+    PrismaClientKnownRequestError: class FakePrismaClientKnownRequestError extends Error {
+      code?: string
+    },
+  },
 }))
 
 vi.mock('../events', () => ({ publishPriceUpdate: vi.fn() }))

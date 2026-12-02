@@ -54,6 +54,13 @@ export async function writeVenuePricePoints(
 ): Promise<void> {
   if (points.length === 0) return
 
+  // Cycle-deadline checkpoint (#351): an abandoned cycle skips the write it
+  // has not started yet. The checkpoint is before the unit's only statement,
+  // never between statements — `upsertPricePoints` is a single
+  // `INSERT ... ON CONFLICT DO NOTHING`, so it writes all of these points or
+  // none of them, and the events below fire only for points that actually landed.
+  if (signal?.aborted) return
+
   const { inserted } = await upsertPricePoints(points, network)
 
   // A duplicate-only cycle still proves the venue answered and the ingester is

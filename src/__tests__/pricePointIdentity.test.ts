@@ -91,6 +91,13 @@ vi.mock('pg', () => ({
     query(sql: string, values?: unknown[]) {
       return mockQuery(sql, values)
     }
+    connect() {
+      return Promise.resolve({
+        query: (sql: string, values?: unknown[]) => mockQuery(sql, values),
+        release: () => {},
+        on: () => {},
+      })
+    }
     on() {
       return this
     }
@@ -99,6 +106,11 @@ vi.mock('pg', () => ({
 
 vi.mock('@prisma/client', () => ({
   PrismaClient: class FakePrismaClient {},
+  Prisma: {
+    PrismaClientKnownRequestError: class FakePrismaClientKnownRequestError extends Error {
+      code?: string
+    },
+  },
 }))
 
 import { upsertPricePoints, synthesizeEventId, type PricePointWrite } from '../db'
@@ -216,11 +228,12 @@ describe('replaying a batch never stores the same trade twice (#237)', () => {
     expect(fakeTable.length).toBe(2)
   })
 
-  it('passes skipDuplicates so the batch degrades to ON CONFLICT DO NOTHING', async () => {
+  it('writes each batch in a single INSERT ... ON CONFLICT DO NOTHING RETURNING id statement', async () => {
     await upsertPricePoints([point(), point({ eventId: 'another-id' })], 'testnet')
 
-    expect(mockQuery).toHaveBeenCalledTimes(1)
-    const [sql] = mockQuery.mock.calls[0]
+    const insertCalls = mockQuery.mock.calls.filter(([sql]) => /^\s*INSERT INTO price_points/i.test(sql))
+    expect(insertCalls).toHaveLength(1)
+    const [sql] = insertCalls[0]
     expect(sql).toMatch(/^INSERT INTO price_points/i)
     expect(sql).toMatch(/ON CONFLICT \(network, source, event_id\) DO NOTHING/)
     expect(sql).toMatch(/RETURNING id/)
@@ -255,7 +268,8 @@ describe('replaying a batch never stores the same trade twice (#237)', () => {
     expect(result.inserted).toHaveLength(1)
     expect(result.duplicate).toHaveLength(0)
     expect(fakeTable).toHaveLength(1)
-    expect(mockQuery).toHaveBeenCalledTimes(1)
+    const insertCalls = mockQuery.mock.calls.filter(([sql]) => /^\s*INSERT INTO price_points/i.test(sql))
+    expect(insertCalls).toHaveLength(1)
   })
 })
 
@@ -314,6 +328,24 @@ describe('synthesized event ids are deterministic from content, never random', (
   it('keeps a natural event id unchanged', async () => {
     await upsertPricePoints([point({ eventId: '277710193062797312-0' })], 'testnet')
     expect(fakeTable[0].eventId).toBe('277710193062797312-0')
+  })
+
+  it('preserves synthetic event ids when only observedAt is supplied (timestamp omitted)', async () => {
+    const observedAt = new Date('2026-10-17T08:00:00.000Z')
+    const input = point({ eventId: undefined, timestamp: undefined, observedAt })
+    const expectedId = synthesizeEventId('testnet', input)
+
+    const first = await upsertPricePoints([input], 'testnet')
+    expect(first.inserted).toHaveLength(1)
+    expect(fakeTable[0].eventId).toBe(expectedId)
+
+    const replay = await upsertPricePoints(
+      [point({ eventId: undefined, timestamp: undefined, observedAt: new Date(observedAt.getTime()) })],
+      'testnet',
+    )
+    expect(replay.inserted).toHaveLength(0)
+    expect(replay.duplicate).toHaveLength(1)
+    expect(fakeTable).toHaveLength(1)
   })
 })
 

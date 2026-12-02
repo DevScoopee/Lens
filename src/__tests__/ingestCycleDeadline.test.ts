@@ -46,7 +46,7 @@ import {
   getCycleDeadlineMs,
   DEFAULT_CYCLE_DEADLINE_MS,
 } from '../ingest/cycleDeadline'
-import { startVenueAdapter } from '../ingest/venues/runner'
+import { startVenueAdapter, writeVenuePricePoints } from '../ingest/venues/runner'
 import type { VenueAdapter } from '../ingest/venues/types'
 import { ingestPair as sdexIngestPair } from '../ingest/venues/sdex'
 import { ingester_abandoned_cycles_total } from '../metrics'
@@ -197,6 +197,35 @@ describe('slow upstream (#351 acceptance)', () => {
     expect(mocks.setIndexerCursor).toHaveBeenCalledTimes(1)
     expect(await abandonedTotal()).toBe(1) // (b) must not count as abandoned
   }, 10_000)
+
+  it('skips writeVenuePricePoints before upserting when the cycle signal is already aborted', async () => {
+    const controller = new AbortController()
+    controller.abort()
+
+    await writeVenuePricePoints(
+      'Aquarius',
+      [
+        {
+          assetA: 'XLM',
+          assetB: 'USDC',
+          pairKey: pair.pairKey,
+          source: 'aquarius_amm',
+          price: 0.25,
+          baseVolume: 0,
+          counterVolume: 0,
+          ledger: 1,
+          observedAt: new Date('2026-10-17T08:00:00.000Z'),
+          sourceTime: null,
+          timestamp: new Date('2026-10-17T08:00:00.000Z'),
+        },
+      ],
+      pair as never,
+      'testnet',
+      controller.signal,
+    )
+
+    expect(mocks.upsertPricePoints).not.toHaveBeenCalled()
+  })
 })
 
 describe('getCycleDeadlineMs — configurable per ingester (#351)', () => {

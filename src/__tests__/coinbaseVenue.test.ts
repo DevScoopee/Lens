@@ -65,6 +65,13 @@ vi.mock('pg', () => ({
     query(sql: string, values?: unknown[]) {
       return mocks.query(sql, values)
     }
+    connect() {
+      return Promise.resolve({
+        query: (sql: string, values?: unknown[]) => mocks.query(sql, values),
+        release: () => {},
+        on: () => {},
+      })
+    }
     on() {
       return this
     }
@@ -73,6 +80,11 @@ vi.mock('pg', () => ({
 
 vi.mock('@prisma/client', () => ({
   PrismaClient: class FakePrismaClient {},
+  Prisma: {
+    PrismaClientKnownRequestError: class FakePrismaClientKnownRequestError extends Error {
+      code?: string
+    },
+  },
 }))
 
 vi.mock('../webhookDispatcher', () => ({ dispatchPriceUpdate: mocks.dispatchPriceUpdate }))
@@ -236,7 +248,8 @@ describe('Coinbase venue cycle against a stubbed exchange (#644)', () => {
     await coinbaseAdapter.ingestPair(XLM_USD, 'testnet')
     await coinbaseAdapter.ingestPair(XLM_USD, 'testnet')
 
-    expect(mocks.query).toHaveBeenCalledTimes(3)
+    const insertCalls = mocks.query.mock.calls.filter(([sql]) => /^\s*INSERT INTO price_points/i.test(sql))
+    expect(insertCalls).toHaveLength(3)
     expect(fakeTable).toHaveLength(1)
   })
 

@@ -1,5 +1,5 @@
 import { PrismaClient, Prisma } from '@prisma/client'
-import { Pool } from 'pg'
+import { Pool, type PoolClient, type QueryResult } from 'pg'
 import { createHash, randomUUID } from 'node:crypto'
 import {
   db_query_duration_seconds,
@@ -636,6 +636,10 @@ export async function upsertPricePoints(
     boundsAccepted.push(point)
   }
 
+  // Bounds-rejected / non-finite points are dropped before reaching the database
+  // and counted in price_rejected_total rather than written to
+  // quarantined_price_points (whose price and reference_median columns are
+  // non-null Decimal(36, 18)).
   for (const point of quarantined) {
     price_rejected_total.inc({
       pair: point.pairKey, network, venue: point.source, reason: 'out_of_bounds',
@@ -643,40 +647,44 @@ export async function upsertPricePoints(
   }
 
   let plausible = boundsAccepted
-  if (boundsAccepted.length > 0 && typeof (prisma as any)?.pricePoint?.findMany === 'function') {
+  if (boundsAccepted.length > 0) {
+    // Fill missing timestamps only on the copy passed to plausibility/quarantine
+    // so synthesizeEventId still hashes the caller's original timestamp slot
+    // (preserving #620 semantics for observedAt-only or timestamp-less rows).
+    const plausibilityInputs = boundsAccepted.map(point => ({
+      ...point,
+      timestamp: point.timestamp ?? point.observedAt ?? new Date(),
+    }))
+    const originalByInput = new Map(plausibilityInputs.map((input, i) => [input, boundsAccepted[i]]))
+
     const partitioned = await partitionPricePointsByPlausibility(
-      boundsAccepted.map(point => ({
-        ...point,
-        timestamp: point.timestamp ?? point.observedAt ?? new Date(),
-      })) as any,
+      plausibilityInputs as any,
       network,
       { prismaClient: prisma }
     )
-    plausible = partitioned.accepted as PricePointWrite[]
+    plausible = partitioned.accepted.map(input => originalByInput.get(input as any) ?? (input as PricePointWrite))
     if (partitioned.quarantined.length > 0) {
       quarantined.push(...(partitioned.quarantined as PricePointWrite[]))
-      if ((prisma as any).quarantinedPricePoint?.createMany) {
-        await (prisma as any).quarantinedPricePoint.createMany({
-          data: partitioned.quarantined.map(q => ({
-            network,
-            assetA: q.assetA,
-            assetB: q.assetB,
-            pairKey: q.pairKey,
-            source: q.source,
-            poolId: q.poolId ?? null,
-            price: q.price,
-            baseVolume: q.baseVolume,
-            counterVolume: q.counterVolume,
-            ledger: q.ledger,
-            timestamp: q.timestamp,
-            eventId: q.eventId ?? null,
-            referenceMedian: q.referenceMedian,
-            rejectionReason: q.rejectionReason,
-            rejectionBound: q.rejectionBound,
-            quarantinedAt: q.quarantinedAt,
-          })),
-        })
-      }
+      await prisma.quarantinedPricePoint.createMany({
+        data: partitioned.quarantined.map(q => ({
+          network,
+          assetA: q.assetA,
+          assetB: q.assetB,
+          pairKey: q.pairKey,
+          source: q.source,
+          poolId: q.poolId ?? null,
+          price: q.price,
+          baseVolume: q.baseVolume,
+          counterVolume: q.counterVolume,
+          ledger: q.ledger,
+          timestamp: q.timestamp,
+          eventId: q.eventId ?? null,
+          referenceMedian: q.referenceMedian,
+          rejectionReason: q.rejectionReason,
+          rejectionBound: q.rejectionBound,
+          quarantinedAt: q.quarantinedAt,
+        })),
+      })
       for (const q of partitioned.quarantined) {
         price_points_quarantined_total.inc({ source: q.source, network })
       }

@@ -197,7 +197,7 @@ export async function ingestPair(pair: WatchedPair, network: NetworkName = activ
   // whole: `writeSdexPricePoints` commits the page upsert and the cursor
   // advance together, so a cycle abandoned here skips both — never one
   // without the other. Skipping merely re-reads the same page next cycle;
-  // `upsertPricePoints` uses skipDuplicates, so the replay is idempotent.
+  // `upsertPricePoints` uses `ON CONFLICT DO NOTHING`, so the replay is idempotent.
   if (signal?.aborted) return
 
   await writeSdexPricePoints(derived, pair, network)

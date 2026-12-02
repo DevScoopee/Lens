@@ -29,48 +29,59 @@ interface MockQuarantinedRow extends MockPricePointRow {
 let storedPricePoints: MockPricePointRow[] = []
 let storedQuarantinedPoints: MockQuarantinedRow[] = []
 
+function runFakeQuery(sql: string, values?: unknown[]) {
+  if (!/^\s*INSERT INTO price_points/i.test(sql) || !values) {
+    return Promise.resolve({ rows: [], rowCount: 0 })
+  }
+  const COLUMNS = 15
+  const inserted: { id: string }[] = []
+  for (let i = 0; i < values.length / COLUMNS; i++) {
+    const base = i * COLUMNS
+    const row: MockPricePointRow = {
+      id: values[base] as string,
+      network: values[base + 1] as string,
+      assetA: values[base + 2] as string,
+      assetB: values[base + 3] as string,
+      pairKey: values[base + 4] as string,
+      source: values[base + 5] as string,
+      poolId: (values[base + 6] as string | null) ?? null,
+      price: values[base + 7],
+      baseVolume: values[base + 8],
+      counterVolume: values[base + 9],
+      ledger: values[base + 10] as number,
+      timestamp: new Date(values[base + 11] as string),
+      eventId: (values[base + 14] as string | null) ?? null,
+    }
+    const exists = storedPricePoints.some(
+      p =>
+        (p.id === row.id && p.timestamp.getTime() === row.timestamp.getTime()) ||
+        (row.eventId != null &&
+          p.network === row.network &&
+          p.source === row.source &&
+          p.eventId === row.eventId),
+    )
+    if (!exists) {
+      storedPricePoints.push(row)
+      inserted.push({ id: row.id as string })
+    }
+  }
+  return Promise.resolve({ rows: inserted, rowCount: inserted.length })
+}
+
 vi.mock('pg', () => ({
   Pool: class FakePool {
     query(sql: string, values?: unknown[]) {
-      if (!/^\s*INSERT INTO price_points/i.test(sql) || !values) {
-        return Promise.resolve({ rows: [], rowCount: 0 })
-      }
-      const COLUMNS = 15
-      const inserted: { id: string }[] = []
-      for (let i = 0; i < values.length / COLUMNS; i++) {
-        const base = i * COLUMNS
-        const row: MockPricePointRow = {
-          id: values[base] as string,
-          network: values[base + 1] as string,
-          assetA: values[base + 2] as string,
-          assetB: values[base + 3] as string,
-          pairKey: values[base + 4] as string,
-          source: values[base + 5] as string,
-          poolId: (values[base + 6] as string | null) ?? null,
-          price: values[base + 7],
-          baseVolume: values[base + 8],
-          counterVolume: values[base + 9],
-          ledger: values[base + 10] as number,
-          timestamp: new Date(values[base + 11] as string),
-          eventId: (values[base + 14] as string | null) ?? null,
-        }
-        const exists = storedPricePoints.some(
-          p =>
-            (p.id === row.id && p.timestamp.getTime() === row.timestamp.getTime()) ||
-            (row.eventId != null &&
-              p.network === row.network &&
-              p.source === row.source &&
-              p.eventId === row.eventId),
-        )
-        if (!exists) {
-          storedPricePoints.push(row)
-          inserted.push({ id: row.id as string })
-        }
-      }
-      return Promise.resolve({ rows: inserted, rowCount: inserted.length })
+      return runFakeQuery(sql, values)
     }
     on() {
       return this
+    }
+    connect() {
+      return Promise.resolve({
+        query: (sql: string, values?: unknown[]) => runFakeQuery(sql, values),
+        release: () => {},
+        on: () => {},
+      })
     }
   },
 }))
@@ -360,6 +371,55 @@ describe('Issue #238: Ingest-Time Price Tick Plausibility & Quarantine', () => {
     expect(storedPricePoints.find((p) => p.price === 80.0)).toBeUndefined()
     // 80.0 must be in quarantine
     expect(storedQuarantinedPoints.find((p) => p.price === 80.0)).toBeDefined()
+  })
+
+  it('does not mutate timestamp before synthesizeEventId when plausibility runs', async () => {
+    const { upsertPricePoints, synthesizeEventId } = await import('../db')
+    const network = 'testnet'
+    const pairKey = `USDC:${USDC_ISSUER}/XLM`
+    const observedAt = new Date('2026-10-17T08:00:00.000Z')
+
+    const observedOnly = {
+      assetA: 'XLM',
+      assetB: `USDC:${USDC_ISSUER}`,
+      pairKey,
+      source: 'aquarius_amm',
+      price: 100.0,
+      baseVolume: 10,
+      counterVolume: 1000,
+      ledger: 4001,
+      observedAt,
+    }
+    const expectedId = synthesizeEventId(network, observedOnly)
+
+    const res1 = await upsertPricePoints([observedOnly], network)
+    expect(res1.inserted).toHaveLength(1)
+    expect(storedPricePoints[0].eventId).toBe(expectedId)
+
+    // Replay at a later wall-clock time without timestamp -> still deduplicates (#620).
+    vi.useFakeTimers()
+    try {
+      vi.setSystemTime(new Date('2026-10-17T08:00:00.000Z'))
+      const noTimestamps = {
+        assetA: 'XLM',
+        assetB: `USDC:${USDC_ISSUER}`,
+        pairKey,
+        source: 'aquarius_amm',
+        price: 101.0,
+        baseVolume: 10,
+        counterVolume: 1010,
+        ledger: 4002,
+      }
+      const firstNoTs = await upsertPricePoints([noTimestamps], network)
+      expect(firstNoTs.inserted).toHaveLength(1)
+
+      vi.setSystemTime(new Date('2026-10-17T08:05:00.000Z'))
+      const replayNoTs = await upsertPricePoints([{ ...noTimestamps }], network)
+      expect(replayNoTs.inserted).toHaveLength(0)
+      expect(replayNoTs.duplicate).toHaveLength(1)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })
 
