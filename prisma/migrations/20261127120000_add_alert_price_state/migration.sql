@@ -18,9 +18,12 @@ CREATE TABLE "alert_price_states" (
     CONSTRAINT "alert_price_states_pkey" PRIMARY KEY ("network","pair_key")
 );
 
--- Per-webhook armed/fired state and cool-down timestamp, stored on the
--- webhook row so fire-and-advance is one conditional UPDATE and multi-instance
--- deployments cannot double-deliver or lose cool-down across restarts (#775).
+-- Per-webhook issuer binding, armed/fired state and cool-down timestamp,
+-- stored on the webhook row so issuer-qualified subscriptions never cross-fire,
+-- fire-and-advance is one conditional UPDATE, and multi-instance deployments
+-- cannot double-deliver or lose cool-down across restarts (#775).
 ALTER TABLE "webhooks"
+    ADD COLUMN "asset_a_issuer" TEXT,
+    ADD COLUMN "asset_b_issuer" TEXT,
     ADD COLUMN "armed" BOOLEAN,
     ADD COLUMN "last_fired_at" TIMESTAMP(3);

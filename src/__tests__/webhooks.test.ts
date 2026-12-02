@@ -304,8 +304,36 @@ describe('POST /webhooks', () => {
     const createCall = vi.mocked(prisma.webhook.create).mock.calls[0][0].data
     expect(createCall.assetA).toBe('XLM')
     expect(createCall.assetB).toBe('USD')
+    expect(createCall.assetAIssuer).toBeNull()
+    expect(createCall.assetBIssuer).toBeNull()
     expect(createCall.threshold).toBe(0.1)
     expect(createCall.direction).toBe('below')
+  })
+
+  it('stores assetAIssuer and assetBIssuer when registering a pair with an issuer', async () => {
+    const app = await buildApp()
+    const fakeWebhook = { id: 'abc-issuer', secret: 'beef'.repeat(16) }
+    vi.mocked(prisma.webhook.create).mockResolvedValue(fakeWebhook as any)
+
+    const usdcIssuer = 'GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN'
+    const res = await app.inject({
+      method: 'POST',
+      url: '/webhooks',
+      payload: {
+        url: 'https://example.com/hook',
+        assetA: 'native',
+        assetB: `USDC:${usdcIssuer}`,
+        threshold: 0.15,
+        direction: 'above',
+      },
+    })
+
+    expect(res.statusCode).toBe(201)
+    const createCall = vi.mocked(prisma.webhook.create).mock.calls[0][0].data
+    expect(createCall.assetA).toBe('XLM')
+    expect(createCall.assetB).toBe('USDC')
+    expect(createCall.assetAIssuer).toBeNull()
+    expect(createCall.assetBIssuer).toBe(usdcIssuer)
   })
 
   it('fires dispatcher end-to-end for native/CODE:ISSUER and swapped pairs', async () => {

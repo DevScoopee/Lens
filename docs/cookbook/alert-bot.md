@@ -198,7 +198,11 @@ The rule, in full:
    every sample.
 5. **A cool-down caps delivery per webhook.** The same webhook is not delivered
    twice inside `ALERT_COOLDOWN_SECONDS` (default 300s), even if the price does
-   leave the band and cross back in.
+   leave the band and cross back in. A second crossing inside the cool-down
+   window is **dropped on purpose** (disarmed without queueing), so it is not
+   delivered later when the cool-down expires. Only a successful delivery starts
+   the cool-down; if delivery fails after retries, the webhook re-arms so the
+   alert is not lost.
 6. **Testnet and mainnet are separate.** Webhooks are queried for one network,
    pairs come from that network's registry, and the stored previous price is
    keyed by network, so one chain's price can never fire the other's alert.

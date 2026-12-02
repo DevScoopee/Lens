@@ -32,7 +32,7 @@
 import { prisma } from '../db'
 import { activeNetwork, config, type NetworkName } from '../config'
 import { getActivePairs } from '../pairsRegistry'
-import { getAggregatedAlertPrice } from '../aggregator/vwap'
+import { getAggregatedPrice } from '../aggregator/vwap'
 import { createLogger } from '../logger'
 import { deliverThresholdAlert } from '../webhookDispatcher'
 import { hasCrossedThreshold, isOnFarSideOfBand } from './threshold'
@@ -77,11 +77,19 @@ function matchesAssetSide(
  * different issuers never both fire the same webhook.
  */
 function matchWebhookToPair(
-  wh: { assetA: string; assetB: string },
+  wh: { assetA: string; assetB: string; assetAIssuer?: string | null; assetBIssuer?: string | null },
   pairs: readonly WatchedPair[],
 ): WatchedPair | undefined {
-  const whA = parseAssetRef(wh.assetA)
-  const whB = parseAssetRef(wh.assetB)
+  const parsedA = parseAssetRef(wh.assetA)
+  const parsedB = parseAssetRef(wh.assetB)
+  const whA: ParsedAssetRef = {
+    code: parsedA.code,
+    issuer: wh.assetAIssuer ? wh.assetAIssuer.toUpperCase() : parsedA.issuer,
+  }
+  const whB: ParsedAssetRef = {
+    code: parsedB.code,
+    issuer: wh.assetBIssuer ? wh.assetBIssuer.toUpperCase() : parsedB.issuer,
+  }
   return pairs.find(pair => matchesAssetSide(whA, pair.assetA) && matchesAssetSide(whB, pair.assetB))
 }
 
@@ -95,11 +103,76 @@ function isWithinCooldown(
   return Number.isFinite(lastMs) && nowMs - lastMs < cooldownSeconds * 1000
 }
 
+const pendingDeliveries = new Set<Promise<void>>()
+const inFlightDeliveryIds = new Set<string>()
+
+/**
+ * Awaits any background webhook deliveries dispatched by earlier evaluation
+ * passes. Used by tests and shutdown hooks; the evaluation pass itself never
+ * blocks on slow webhook endpoints.
+ */
+export async function flushAlertDeliveries(): Promise<void> {
+  while (pendingDeliveries.size > 0) {
+    await Promise.allSettled(Array.from(pendingDeliveries))
+  }
+}
+
+async function rearmFailedWebhook(webhookId: string): Promise<void> {
+  await prisma.webhook.updateMany({
+    where: { id: webhookId, armed: false },
+    data: { armed: true },
+  })
+}
+
+function dispatchThresholdDelivery(
+  wh: Parameters<typeof deliverThresholdAlert>[0] & { id: string },
+  assetACode: string,
+  assetBCode: string,
+  currentPrice: number,
+  timestamp: string,
+  nowMs: number,
+): void {
+  inFlightDeliveryIds.add(wh.id)
+  const delivery = deliverThresholdAlert(
+    wh,
+    assetACode,
+    assetBCode,
+    currentPrice,
+    timestamp,
+  )
+    .then(async delivered => {
+      if (delivered) {
+        await prisma.webhook.update({
+          where: { id: wh.id },
+          data: { lastFiredAt: new Date(nowMs) },
+        }).catch(err => {
+          // Webhook may have been deleted while delivery was in flight.
+          if (err?.code !== 'P2025') throw err
+        })
+      } else {
+        await rearmFailedWebhook(wh.id)
+      }
+    })
+    .catch(async err => {
+      log.error({ err, webhookId: wh.id }, 'threshold alert delivery failed; re-arming webhook')
+      await rearmFailedWebhook(wh.id).catch(rearmErr => {
+        log.error({ err: rearmErr, webhookId: wh.id }, 'failed to re-arm webhook after delivery error')
+      })
+    })
+    .finally(() => {
+      inFlightDeliveryIds.delete(wh.id)
+      pendingDeliveries.delete(delivery)
+    })
+
+  pendingDeliveries.add(delivery)
+}
+
 /**
  * One evaluation pass for `network`: read the aggregate price of every watched
  * pair that has webhooks, skip stale observations, maintain each webhook's
  * durable armed/fired state, and claim crossings with a single conditional
- * update before delivery so cool-downs only start on successful delivery.
+ * update before launching delivery in the background so a slow endpoint never
+ * stalls other pairs and failed deliveries re-arm the subscription.
  *
  * Exported (rather than only used by the timer) so tests can drive a pass.
  */
@@ -144,7 +217,7 @@ export async function evaluateAlertsOnce(
   for (const { pair, webhooks: pairWebhooks } of grouped.values()) {
     pairsEvaluated++
 
-    const aggregated = await getAggregatedAlertPrice(pair.pairKey, network)
+    const aggregated = await getAggregatedPrice(pair.pairKey, network)
     const currentPrice = aggregated.price
 
     // Skip observations with no positive price or stale/unknown data without
@@ -228,6 +301,8 @@ export async function evaluateAlertsOnce(
           return
         }
 
+        if (inFlightDeliveryIds.has(wh.id)) return
+
         const cutoff = new Date(nowMs - cooldownMs)
         const claimed = await prisma.webhook.updateMany({
           where: {
@@ -242,20 +317,14 @@ export async function evaluateAlertsOnce(
 
         if (claimed.count !== 1) return
 
-        const delivered = await deliverThresholdAlert(
+        dispatchThresholdDelivery(
           wh,
           pair.assetA.code,
           pair.assetB.code,
           currentPrice,
           timestamp,
+          nowMs,
         )
-
-        if (delivered) {
-          await prisma.webhook.update({
-            where: { id: wh.id },
-            data: { lastFiredAt: new Date(nowMs) },
-          })
-        }
       })
     )
   }

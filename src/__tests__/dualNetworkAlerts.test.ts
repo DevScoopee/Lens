@@ -48,7 +48,6 @@ vi.mock('../pairsRegistry', () => ({
 
 vi.mock('../aggregator/vwap', () => ({
   getAggregatedPrice: mocks.aggregate,
-  getAggregatedAlertPrice: mocks.aggregate,
 }))
 
 vi.mock('../network/clients', () => ({

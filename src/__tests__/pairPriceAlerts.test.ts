@@ -32,7 +32,7 @@ const mocks = vi.hoisted(() => ({
       deleteMany: vi.fn(),
     },
   },
-  getAggregatedAlertPrice: vi.fn(),
+  getAggregatedPrice: vi.fn(),
   getActivePairs: vi.fn(),
 }))
 
@@ -52,12 +52,11 @@ vi.mock('../pairsRegistry', () => ({
 }))
 
 vi.mock('../aggregator/vwap', () => ({
-  getAggregatedPrice: mocks.getAggregatedAlertPrice,
-  getAggregatedAlertPrice: mocks.getAggregatedAlertPrice,
+  getAggregatedPrice: mocks.getAggregatedPrice,
 }))
 
 import { crossesThreshold } from '../alerts/threshold'
-import { evaluateAlertsOnce, startAlertEvaluator, stopAlertEvaluator } from '../alerts/evaluator'
+import { evaluateAlertsOnce, flushAlertDeliveries, startAlertEvaluator, stopAlertEvaluator } from '../alerts/evaluator'
 
 const TESTNET_URL = 'https://testnet.example.com/webhook'
 const MAINNET_URL = 'https://mainnet.example.com/webhook'
@@ -75,7 +74,9 @@ interface MockWebhook {
   network: string
   url: string
   assetA: string
+  assetAIssuer: string | null
   assetB: string
+  assetBIssuer: string | null
   threshold: number
   direction: string
   secret: string
@@ -90,7 +91,9 @@ function makeWebhook(overrides: Partial<MockWebhook> = {}): MockWebhook {
     network: 'testnet',
     url: TESTNET_URL,
     assetA: 'XLM',
+    assetAIssuer: null,
     assetB: 'USD',
+    assetBIssuer: null,
     threshold: 0.1,
     direction: 'above',
     secret: 'secret-testnet',
@@ -117,7 +120,7 @@ function aggregateReturns(
   price: number,
   extra: Partial<{ stale: boolean; confidence: 'high' | 'medium' | 'low' | 'unknown' }> = {},
 ): void {
-  mocks.getAggregatedAlertPrice.mockResolvedValue({
+  mocks.getAggregatedPrice.mockResolvedValue({
     price,
     stale: false,
     confidence: 'high',
@@ -127,7 +130,7 @@ function aggregateReturns(
 
 function aggregateSequence(...prices: number[]): void {
   const queue = [...prices]
-  mocks.getAggregatedAlertPrice.mockImplementation(async () => {
+  mocks.getAggregatedPrice.mockImplementation(async () => {
     const next = queue.shift()
     if (next === undefined) throw new Error('aggregate price sequence exhausted')
     return { price: next, stale: false, confidence: 'high' }
@@ -135,7 +138,8 @@ function aggregateSequence(...prices: number[]): void {
 }
 
 describe('#775 pair-level price alerts', () => {
-  beforeEach(() => {
+  beforeEach(async () => {
+    await flushAlertDeliveries()
     vi.clearAllMocks()
     stopAlertEvaluator()
 
@@ -211,6 +215,7 @@ describe('#775 pair-level price alerts', () => {
     aggregateReturns(0.11)
 
     const result = await evaluateAlertsOnce('testnet')
+    await flushAlertDeliveries()
 
     expect(result).toEqual({ pairsEvaluated: 1, pairsSeeded: 0 })
     expect(global.fetch).toHaveBeenCalledTimes(2)
@@ -224,6 +229,7 @@ describe('#775 pair-level price alerts', () => {
     // Staying above the threshold is not another crossing even if cool-down elapsed.
     webhooks.forEach(w => { w.lastFiredAt = null })
     await evaluateAlertsOnce('testnet')
+    await flushAlertDeliveries()
     expect(global.fetch).toHaveBeenCalledTimes(2)
   })
 
@@ -245,12 +251,14 @@ describe('#775 pair-level price alerts', () => {
 
     // 3. Price crosses 0.12 (0.1201): fires exactly once and disarms.
     await evaluateAlertsOnce('testnet')
+    await flushAlertDeliveries()
     expect(global.fetch).toHaveBeenCalledOnce()
     expect(JSON.parse((global.fetch as any).mock.calls[0][1].body).price).toBe(0.1201)
     expect(webhooks[0].armed).toBe(false)
 
     // 4. Price keeps climbing to 0.13: stays disarmed, does not re-fire.
     await evaluateAlertsOnce('testnet')
+    await flushAlertDeliveries()
     expect(global.fetch).toHaveBeenCalledOnce()
     expect(webhooks[0].armed).toBe(false)
   })
@@ -287,6 +295,7 @@ describe('#775 pair-level price alerts', () => {
     // Crosses back above 0.12 -> fires once.
     aggregateReturns(0.13)
     await evaluateAlertsOnce('testnet')
+    await flushAlertDeliveries()
     expect(global.fetch).toHaveBeenCalledOnce()
     expect(webhooks[0].armed).toBe(false)
   })
@@ -333,6 +342,7 @@ describe('#775 pair-level price alerts', () => {
     webhooks[0].armed = true
     aggregateReturns(0.11)
     await evaluateAlertsOnce('testnet')
+    await flushAlertDeliveries()
     expect(global.fetch).toHaveBeenCalledOnce()
     expect(webhooks[0].armed).toBe(false)
 
@@ -354,36 +364,34 @@ describe('#775 pair-level price alerts', () => {
     mocks.prisma.webhook.updateMany.mockResolvedValueOnce({ count: 0 })
 
     await evaluateAlertsOnce('testnet')
+    await flushAlertDeliveries()
     expect(global.fetch).not.toHaveBeenCalled()
     expect(mocks.prisma.webhook.update).not.toHaveBeenCalled()
   })
 
-  it('does not start the cool-down on a failed delivery, and drops (not defers) a second crossing after a successful delivery', async () => {
+  it('re-arms on failed delivery without losing the alert or starting cool-down, and drops (not defers) a second crossing inside cool-down', async () => {
     vi.useFakeTimers()
     try {
       vi.setSystemTime(new Date('2026-12-01T12:00:00.000Z'))
       webhooks = [makeWebhook({ threshold: 0.1, armed: true })]
       primePriceState('testnet', 'XLM-USD', '0.08')
 
-      // 1. Failed delivery (400 client error -> no retries): disarms row, does NOT stamp lastFiredAt.
+      // 1. Failed delivery (400 client error -> no retries): re-arms row and does NOT stamp lastFiredAt.
       global.fetch = vi.fn().mockResolvedValueOnce({ ok: false, status: 400 } as Response)
       aggregateReturns(0.11)
       await evaluateAlertsOnce('testnet')
+      await flushAlertDeliveries()
       expect(global.fetch).toHaveBeenCalledTimes(1)
-      expect(webhooks[0].armed).toBe(false)
+      expect(webhooks[0].armed).toBe(true)
       expect(webhooks[0].lastFiredAt).toBeNull()
 
-      // 2. Drops to far side (0.08) -> re-arms, then 30s later crosses 0.11 and succeeds.
-      // Because the prior attempt failed, cool-down did not suppress this crossing.
-      vi.advanceTimersByTime(30_000)
-      aggregateReturns(0.08)
-      await evaluateAlertsOnce('testnet')
-      expect(webhooks[0].armed).toBe(true)
-
+      // 2. Next pass while price is STILL above threshold (0.11) retries and succeeds
+      // without needing the price to leave the band first.
       global.fetch = vi.fn().mockResolvedValue({ ok: true, status: 200 } as Response)
       vi.advanceTimersByTime(15_000)
       aggregateReturns(0.11)
       await evaluateAlertsOnce('testnet')
+      await flushAlertDeliveries()
       expect(global.fetch).toHaveBeenCalledTimes(1)
       expect(webhooks[0].armed).toBe(false)
       expect(webhooks[0].lastFiredAt).not.toBeNull()
@@ -397,12 +405,14 @@ describe('#775 pair-level price alerts', () => {
       vi.advanceTimersByTime(50_000)
       aggregateReturns(0.11)
       await evaluateAlertsOnce('testnet')
+      await flushAlertDeliveries()
       expect(global.fetch).toHaveBeenCalledTimes(1)
       expect(webhooks[0].armed).toBe(false)
 
       // 4. Advancing past 300s while price stays at 0.11 does NOT deliver the dropped crossing.
       vi.advanceTimersByTime(300_000)
       await evaluateAlertsOnce('testnet')
+      await flushAlertDeliveries()
       expect(global.fetch).toHaveBeenCalledTimes(1)
 
       // 5. Re-arming after cool-down expires allows the next real crossing to deliver.
@@ -411,13 +421,86 @@ describe('#775 pair-level price alerts', () => {
       expect(webhooks[0].armed).toBe(true)
       aggregateReturns(0.11)
       await evaluateAlertsOnce('testnet')
+      await flushAlertDeliveries()
       expect(global.fetch).toHaveBeenCalledTimes(2)
     } finally {
       vi.useRealTimers()
     }
   })
 
-  it('joins webhooks to pairs by issuer so two same-code pairs with different issuers do not cross-fire', async () => {
+  it('re-arms after all three retry attempts fail on 5xx', async () => {
+    vi.useFakeTimers()
+    try {
+      webhooks = [makeWebhook({ threshold: 0.1, armed: true })]
+      primePriceState('testnet', 'XLM-USD', '0.08')
+      aggregateReturns(0.11)
+
+      global.fetch = vi.fn()
+        .mockResolvedValueOnce({ ok: false, status: 503 } as Response)
+        .mockResolvedValueOnce({ ok: false, status: 503 } as Response)
+        .mockResolvedValueOnce({ ok: false, status: 503 } as Response)
+
+      await evaluateAlertsOnce('testnet')
+      // Claimed immediately while retries are in flight.
+      expect(webhooks[0].armed).toBe(false)
+
+      await vi.runAllTimersAsync()
+      await flushAlertDeliveries()
+
+      expect(global.fetch).toHaveBeenCalledTimes(3)
+      expect(webhooks[0].armed).toBe(true)
+      expect(webhooks[0].lastFiredAt).toBeNull()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('does not block other pairs or subsequent passes when one webhook endpoint is slow', async () => {
+    mocks.getActivePairs.mockReturnValue([
+      { pairKey: 'XLM-USD', assetA: { code: 'XLM', issuer: null }, assetB: { code: 'USD', issuer: null } },
+      { pairKey: 'XLM-EURC', assetA: { code: 'XLM', issuer: null }, assetB: { code: 'EURC', issuer: null } },
+    ])
+
+    const SLOW_URL = 'https://slow.example.com/webhook'
+    const FAST_URL = 'https://fast.example.com/webhook'
+    webhooks = [
+      makeWebhook({ id: 'wh-slow', url: SLOW_URL, assetA: 'XLM', assetB: 'USD', armed: true }),
+      makeWebhook({ id: 'wh-fast', url: FAST_URL, assetA: 'XLM', assetB: 'EURC', armed: true }),
+    ]
+    primePriceState('testnet', 'XLM-USD', '0.08')
+    primePriceState('testnet', 'XLM-EURC', '0.08')
+    aggregateReturns(0.11)
+
+    let releaseSlow!: (res: Response) => void
+    const slowFetchPromise = new Promise<Response>(resolve => {
+      releaseSlow = resolve
+    })
+
+    global.fetch = vi.fn().mockImplementation(async (url: string) => {
+      if (url === SLOW_URL) return slowFetchPromise
+      return { ok: true, status: 200 } as Response
+    })
+
+    // Evaluation pass must complete immediately without awaiting the slow endpoint.
+    const result = await evaluateAlertsOnce('testnet')
+    expect(result).toEqual({ pairsEvaluated: 2, pairsSeeded: 0 })
+    expect(global.fetch).toHaveBeenCalledTimes(2)
+
+    // Wait a microtask turn so the fast endpoint's DB update finishes while slow is still pending.
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(webhooks.find(w => w.id === 'wh-fast')?.lastFiredAt).not.toBeNull()
+    expect(webhooks.find(w => w.id === 'wh-slow')?.lastFiredAt).toBeNull()
+    expect(webhooks.find(w => w.id === 'wh-slow')?.armed).toBe(false)
+
+    // Release slow endpoint with failure -> slow webhook re-arms without losing the alert.
+    releaseSlow({ ok: false, status: 400 } as Response)
+    await flushAlertDeliveries()
+    expect(webhooks.find(w => w.id === 'wh-slow')?.armed).toBe(true)
+    expect(webhooks.find(w => w.id === 'wh-slow')?.lastFiredAt).toBeNull()
+  })
+
+  it('joins webhooks to pairs by stored issuer so two same-code pairs with different issuers do not cross-fire', async () => {
     mocks.getActivePairs.mockReturnValue([
       {
         pairKey: `USDC:${ISSUER_A}/XLM`,
@@ -432,39 +515,56 @@ describe('#775 pair-level price alerts', () => {
     ])
 
     webhooks = [
-      makeWebhook({ id: 'wh-issuer-b', assetA: 'XLM', assetB: `USDC:${ISSUER_B}`, threshold: 0.1, armed: true }),
-      makeWebhook({ id: 'wh-bare-code', assetA: 'XLM', assetB: 'USDC', threshold: 0.1, armed: true }),
+      makeWebhook({
+        id: 'wh-issuer-b',
+        assetA: 'XLM',
+        assetAIssuer: null,
+        assetB: 'USDC',
+        assetBIssuer: ISSUER_B,
+        threshold: 0.1,
+        armed: true,
+      }),
+      makeWebhook({
+        id: 'wh-issuer-a',
+        assetA: 'XLM',
+        assetAIssuer: null,
+        assetB: 'USDC',
+        assetBIssuer: ISSUER_A,
+        threshold: 0.1,
+        armed: true,
+      }),
     ]
     primePriceState('testnet', `USDC:${ISSUER_A}/XLM`, '0.08')
     primePriceState('testnet', `USDC:${ISSUER_B}/XLM`, '0.08')
 
     // Issuer A crosses 0.10, Issuer B stays at 0.08:
-    // wh-bare-code binds only to the primary pair (Issuer A) -> fires once;
-    // wh-issuer-b does NOT fire on Issuer A.
-    mocks.getAggregatedAlertPrice.mockImplementation(async (pairKey: string) => ({
+    // only wh-issuer-a fires; wh-issuer-b stays armed.
+    mocks.getAggregatedPrice.mockImplementation(async (pairKey: string) => ({
       price: pairKey === `USDC:${ISSUER_A}/XLM` ? 0.11 : 0.08,
       stale: false,
       confidence: 'high',
     }))
 
     await evaluateAlertsOnce('testnet')
+    await flushAlertDeliveries()
     expect(global.fetch).toHaveBeenCalledTimes(1)
-    expect(webhooks.find(w => w.id === 'wh-bare-code')?.armed).toBe(false)
+    expect(webhooks.find(w => w.id === 'wh-issuer-a')?.armed).toBe(false)
     expect(webhooks.find(w => w.id === 'wh-issuer-b')?.armed).toBe(true)
 
-    // Now Issuer B crosses 0.10: only wh-issuer-b fires (wh-bare-code never binds to Issuer B).
-    webhooks.find(w => w.id === 'wh-bare-code')!.armed = true
-    webhooks.find(w => w.id === 'wh-bare-code')!.lastFiredAt = null
-    mocks.getAggregatedAlertPrice.mockImplementation(async (pairKey: string) => ({
+    // Now Issuer B crosses 0.10: only wh-issuer-b fires (wh-issuer-a never binds to Issuer B).
+    webhooks.find(w => w.id === 'wh-issuer-a')!.armed = true
+    webhooks.find(w => w.id === 'wh-issuer-a')!.lastFiredAt = null
+    mocks.getAggregatedPrice.mockImplementation(async (pairKey: string) => ({
       price: pairKey === `USDC:${ISSUER_B}/XLM` ? 0.11 : 0.08,
       stale: false,
       confidence: 'high',
     }))
 
     await evaluateAlertsOnce('testnet')
+    await flushAlertDeliveries()
     expect(global.fetch).toHaveBeenCalledTimes(2)
     expect(webhooks.find(w => w.id === 'wh-issuer-b')?.armed).toBe(false)
-    expect(webhooks.find(w => w.id === 'wh-bare-code')?.armed).toBe(true)
+    expect(webhooks.find(w => w.id === 'wh-issuer-a')?.armed).toBe(true)
   })
 
   it('evaluates testnet and mainnet separately', async () => {
@@ -478,6 +578,7 @@ describe('#775 pair-level price alerts', () => {
     aggregateReturns(0.11)
 
     await evaluateAlertsOnce('testnet')
+    await flushAlertDeliveries()
     expect(global.fetch).toHaveBeenCalledOnce()
     expect((global.fetch as any).mock.calls[0][0]).toBe(TESTNET_URL)
 
@@ -493,6 +594,7 @@ describe('#775 pair-level price alerts', () => {
 
     aggregateReturns(0.11)
     await evaluateAlertsOnce('mainnet')
+    await flushAlertDeliveries()
     expect(global.fetch).toHaveBeenCalledTimes(2)
     expect((global.fetch as any).mock.calls[1][0]).toBe(MAINNET_URL)
   })
@@ -503,6 +605,7 @@ describe('#775 pair-level price alerts', () => {
     aggregateReturns(0.09)
 
     await evaluateAlertsOnce('testnet')
+    await flushAlertDeliveries()
     expect(global.fetch).toHaveBeenCalledOnce()
     const [, opts] = (global.fetch as any).mock.calls[0]
     expect(JSON.parse(opts.body)).toMatchObject({ price: 0.09, direction: 'below' })
@@ -514,7 +617,7 @@ describe('#775 pair-level price alerts', () => {
 
     const result = await evaluateAlertsOnce('testnet')
     expect(result).toEqual({ pairsEvaluated: 0, pairsSeeded: 0 })
-    expect(mocks.getAggregatedAlertPrice).not.toHaveBeenCalled()
+    expect(mocks.getAggregatedPrice).not.toHaveBeenCalled()
   })
 
   it('evaluates on a timer and stops cleanly', async () => {
@@ -528,11 +631,11 @@ describe('#775 pair-level price alerts', () => {
       startAlertEvaluator('testnet', 1_000)
 
       await vi.advanceTimersByTimeAsync(1_000)
-      expect(mocks.getAggregatedAlertPrice).toHaveBeenCalledTimes(1)
+      expect(mocks.getAggregatedPrice).toHaveBeenCalledTimes(1)
 
       stopAlertEvaluator()
       await vi.advanceTimersByTimeAsync(5_000)
-      expect(mocks.getAggregatedAlertPrice).toHaveBeenCalledTimes(1)
+      expect(mocks.getAggregatedPrice).toHaveBeenCalledTimes(1)
     } finally {
       stopAlertEvaluator()
       vi.useRealTimers()

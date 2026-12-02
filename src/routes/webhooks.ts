@@ -87,6 +87,8 @@ export async function registerWebhookRoutes(app: FastifyInstance) {
     const isReversed = !matchA
     const storedA = pair.assetA.code
     const storedB = pair.assetB.code
+    const storedAIssuer = pair.assetA.issuer ?? null
+    const storedBIssuer = pair.assetB.issuer ?? null
     const storedThreshold = isReversed ? 1 / threshold : threshold
     const storedDirection = isReversed ? (direction === 'above' ? 'below' : 'above') : direction
 
@@ -97,7 +99,9 @@ export async function registerWebhookRoutes(app: FastifyInstance) {
         network: targetNetwork,
         url,
         assetA: storedA,
+        assetAIssuer: storedAIssuer,
         assetB: storedB,
+        assetBIssuer: storedBIssuer,
         threshold: storedThreshold,
         direction: storedDirection,
         secret,
