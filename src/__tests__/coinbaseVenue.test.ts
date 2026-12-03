@@ -15,29 +15,45 @@ const { fakeTable, mocks } = vi.hoisted(() => {
   process.env.COINBASE_ENABLED_MAINNET = 'true'
 
   const table: any[] = []
-  let seq = 0
-  const createMany = vi.fn(({ data, skipDuplicates }: any) => {
-    let count = 0
-    for (const row of data) {
-      const id = row.id ?? `gen-${++seq}`
-      const timestamp = new Date(row.timestamp)
-      const pkClash = table.some(r => r.id === id && r.timestamp.getTime() === timestamp.getTime())
+  const COLUMNS = 15
+  const query = vi.fn((sql: string, values?: unknown[]) => {
+    if (!/^\s*INSERT INTO price_points/i.test(sql) || !values) {
+      return Promise.resolve({ rows: [], rowCount: 0 })
+    }
+    const inserted: { id: string }[] = []
+    for (let i = 0; i < values.length / COLUMNS; i++) {
+      const base = i * COLUMNS
+      const row = {
+        id: values[base] as string,
+        network: values[base + 1] as string,
+        assetA: values[base + 2] as string,
+        assetB: values[base + 3] as string,
+        pairKey: values[base + 4] as string,
+        source: values[base + 5] as string,
+        poolId: (values[base + 6] as string | null) ?? null,
+        price: values[base + 7],
+        baseVolume: values[base + 8],
+        counterVolume: values[base + 9],
+        ledger: values[base + 10] as number,
+        timestamp: new Date(values[base + 11] as string),
+        observedAt: new Date(values[base + 12] as string),
+        sourceTime: values[base + 13] ? new Date(values[base + 13] as string) : null,
+        eventId: values[base + 14] as string | null,
+      }
+      const pkClash = table.some(r => r.id === row.id && r.timestamp.getTime() === row.timestamp.getTime())
       const uqClash =
         row.eventId != null &&
         table.some(r => r.network === row.network && r.source === row.source && r.eventId === row.eventId)
-      if (pkClash || uqClash) {
-        if (skipDuplicates) continue
-        throw Object.assign(new Error('duplicate key value violates unique constraint'), { code: 'P2002' })
-      }
-      table.push({ ...row, id, timestamp })
-      count++
+      if (pkClash || uqClash) continue
+      table.push(row)
+      inserted.push({ id: row.id })
     }
-    return Promise.resolve({ count })
+    return Promise.resolve({ rows: inserted, rowCount: inserted.length })
   })
   return {
     fakeTable: table,
     mocks: {
-      createMany,
+      query,
       dispatchPriceUpdate: vi.fn().mockResolvedValue(undefined),
       publishPriceUpdate: vi.fn(),
     },
@@ -46,8 +62,15 @@ const { fakeTable, mocks } = vi.hoisted(() => {
 
 vi.mock('pg', () => ({
   Pool: class FakePool {
-    query() {
-      return Promise.resolve({ rows: [] })
+    query(sql: string, values?: unknown[]) {
+      return mocks.query(sql, values)
+    }
+    connect() {
+      return Promise.resolve({
+        query: (sql: string, values?: unknown[]) => mocks.query(sql, values),
+        release: () => {},
+        on: () => {},
+      })
     }
     on() {
       return this
@@ -56,8 +79,11 @@ vi.mock('pg', () => ({
 }))
 
 vi.mock('@prisma/client', () => ({
-  PrismaClient: class FakePrismaClient {
-    pricePoint = { createMany: (args: any) => mocks.createMany(args) }
+  PrismaClient: class FakePrismaClient {},
+  Prisma: {
+    PrismaClientKnownRequestError: class FakePrismaClientKnownRequestError extends Error {
+      code?: string
+    },
   },
 }))
 
@@ -222,7 +248,8 @@ describe('Coinbase venue cycle against a stubbed exchange (#644)', () => {
     await coinbaseAdapter.ingestPair(XLM_USD, 'testnet')
     await coinbaseAdapter.ingestPair(XLM_USD, 'testnet')
 
-    expect(mocks.createMany).toHaveBeenCalledTimes(3)
+    const insertCalls = mocks.query.mock.calls.filter(([sql]) => /^\s*INSERT INTO price_points/i.test(sql))
+    expect(insertCalls).toHaveLength(3)
     expect(fakeTable).toHaveLength(1)
   })
 
@@ -252,7 +279,7 @@ describe('Coinbase venue cycle against a stubbed exchange (#644)', () => {
     await coinbaseAdapter.ingestPair(pair, 'testnet')
 
     expect(fakeTable).toHaveLength(0)
-    expect(mocks.createMany).not.toHaveBeenCalled()
+    expect(mocks.query).not.toHaveBeenCalled()
   })
 })
 
@@ -267,7 +294,7 @@ describe('Coinbase prices only allow-listed assets, by code and issuer (#644)', 
 
     expect(requests).toHaveLength(0)
     expect(fakeTable).toHaveLength(0)
-    expect(mocks.createMany).not.toHaveBeenCalled()
+    expect(mocks.query).not.toHaveBeenCalled()
   })
 
   it("does not take one network's USDC issuer on the other network", async () => {

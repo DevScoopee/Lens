@@ -23,13 +23,14 @@
  * 3. Checkpoints are placed **before a unit's write sequence starts, never in
  *    the middle of one** — that is the "check how each ingester writes before
  *    changing the control flow" part of #351. Writes in Lens are already
- *    atomic units: `upsertPricePoints` is one `createMany(skipDuplicates)`, the
- *    SDEX/AMM cursor advance rides together with its page upsert, the snapshot
- *    append is one `INSERT … ON CONFLICT … DO NOTHING`. So an abandoned cycle
- *    either has not started a unit — the unit is skipped and its data re-read
- *    next cycle, where `skipDuplicates` makes the replay idempotent — or it
- *    runs the unit whole. A partial write cannot survive abandonment because
- *    no checkpoint sits between statements a unit commits together.
+ *    atomic units: `upsertPricePoints` is one `INSERT … ON CONFLICT DO NOTHING`,
+ *    the SDEX/AMM cursor advance rides together with its page upsert, the
+ *    snapshot append is one `INSERT … ON CONFLICT … DO NOTHING`. So an
+ *    abandoned cycle either has not started a unit — the unit is skipped and
+ *    its data re-read next cycle, where `ON CONFLICT DO NOTHING` makes the
+ *    replay idempotent — or it runs the unit whole. A partial write cannot
+ *    survive abandonment because no checkpoint sits between statements a unit
+ *    commits together.
  */
 
 import type { NetworkName } from '../config'

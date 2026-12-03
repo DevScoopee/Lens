@@ -134,28 +134,39 @@ const { mockPrisma, mockPgPool, mockUpsertPricePoints, storedGaps, storedPoints 
   }
 
   const mockUpsertPricePoints = vi.fn(async (points: any[], network: any) => {
-    if (points.length === 0) return 0
-    const res = await mockPrisma.pricePoint.createMany({
-      data: points.map(p => ({
-        id: p.id ?? (p.eventId ? `${network}:${p.source}:${p.eventId}` : undefined),
-        network,
-        assetA: p.assetA,
-        assetB: p.assetB,
-        pairKey: p.pairKey,
-        source: p.source,
-        poolId: p.poolId ?? null,
-        price: p.price,
-        baseVolume: p.baseVolume,
-        counterVolume: p.counterVolume,
-        ledger: p.ledger,
-        observedAt: p.observedAt ?? p.timestamp ?? new Date(),
-        sourceTime: p.sourceTime !== undefined ? p.sourceTime : null,
-        timestamp: p.timestamp ?? p.observedAt ?? new Date(),
-        eventId: p.eventId ?? null,
-      })),
-      skipDuplicates: true,
-    })
-    return res.count
+    if (points.length === 0) return { inserted: [], duplicate: [], quarantined: [] }
+    const inserted: any[] = []
+    const duplicate: any[] = []
+    for (const p of points) {
+      const observedAt = p.observedAt ?? p.timestamp ?? new Date()
+      const sourceTime = p.sourceTime !== undefined ? p.sourceTime : null
+      const timestamp = p.timestamp ?? observedAt
+      const res = await mockPrisma.pricePoint.createMany({
+        data: [
+          {
+            id: p.id ?? (p.eventId ? `${network}:${p.source}:${p.eventId}` : undefined),
+            network,
+            assetA: p.assetA,
+            assetB: p.assetB,
+            pairKey: p.pairKey,
+            source: p.source,
+            poolId: p.poolId ?? null,
+            price: p.price,
+            baseVolume: p.baseVolume,
+            counterVolume: p.counterVolume,
+            ledger: p.ledger,
+            timestamp,
+            observedAt,
+            sourceTime,
+            eventId: p.eventId ?? null,
+          },
+        ],
+        skipDuplicates: true,
+      })
+      if (res.count > 0) inserted.push(p)
+      else duplicate.push(p)
+    }
+    return { inserted, duplicate, quarantined: [] }
   })
 
   return { mockPrisma, mockPgPool, mockUpsertPricePoints, storedGaps, storedPoints }

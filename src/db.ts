@@ -1,6 +1,6 @@
 import { PrismaClient, Prisma } from '@prisma/client'
 import { Pool, type PoolClient, type QueryResult } from 'pg'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import {
   db_query_duration_seconds,
   db_pool_connections_in_use,
@@ -11,7 +11,10 @@ import {
   db_statement_timeout_seconds,
   setPoolMetricsUpdater,
   price_points_accepted_total,
+  price_points_duplicate_total,
+  price_points_inserted_total,
   price_points_quarantined_total,
+  price_rejected_total,
 } from './metrics'
 import { config, type NetworkName } from './config'
 import { createLogger } from './logger'
@@ -568,8 +571,8 @@ export function databaseErrorReply(
  * during a deploy must not store the same observation twice — duplicated
  * trades inflate volume and skew the volume-weighted VWAP. The unique index
  * price_point_identity on (network, source, event_id) makes that impossible at
- * the database level, and `skipDuplicates` turns the write into an idempotent
- * insert (ON CONFLICT DO NOTHING): the replay is absorbed, not errored.
+ * the database level, and ON CONFLICT DO NOTHING turns the write into an
+ * idempotent insert: the replay is absorbed, not errored.
  *
  * The index only catches rows that HAVE an event id — Postgres treats NULLs as
  * distinct in a unique index — so a null eventId would leave a source entirely
@@ -579,54 +582,91 @@ export function databaseErrorReply(
  * Horizon trade id / TOID — pass it through unchanged, and snapshot venues
  * without one derive theirs from pool state (see venues/amm.ts and
  * venues/soroswap.ts).
+ *
+ * INSERT ... RETURNING id reports exactly which rows landed. Prisma's
+ * createMany exposes only a count, which cannot tell callers which points were
+ * duplicates — and publishing events for those made quiet pools look active.
+ * The ids are generated here (rather than relying on a database default) so
+ * each input row can be matched to its insertion result by index.
  */
-export async function upsertPricePoints(points: {
-  id?: string
-  assetA: string; assetB: string; pairKey: string; source: string
-  poolId?: string; price: number; baseVolume: number; counterVolume: number
-  ledger: number; observedAt?: Date; sourceTime?: Date | null; timestamp?: Date; eventId?: string
-}[], network: NetworkName): Promise<any> {
-  if (points.length === 0) return Object.assign(Object(0), { count: 0, acceptedPoints: [], quarantinedPoints: [] })
+export interface PricePointWrite {
+  assetA: string
+  assetB: string
+  pairKey: string
+  source: string
+  poolId?: string
+  price: number
+  baseVolume: number
+  counterVolume: number
+  ledger: number
+  observedAt?: Date
+  sourceTime?: Date | null
+  timestamp?: Date
+  eventId?: string
+}
 
-  const { accepted, quarantined } = await partitionPricePointsByPlausibility(points as any, network)
+export interface PricePointWriteResult {
+  inserted: PricePointWrite[]
+  duplicate: PricePointWrite[]
+  quarantined: PricePointWrite[]
+}
 
-  let acceptedCount = 0
-  if (accepted.length > 0) {
-    const result = await prisma.pricePoint.createMany({
-      data: accepted.map((p: any) => {
-        const observedAt = p.observedAt ?? p.timestamp ?? new Date()
-        const sourceTime = p.sourceTime !== undefined ? p.sourceTime : null
-        const timestamp = p.timestamp ?? observedAt
-        return {
-          id: p.id ?? (p.eventId ? `${network}:${p.source}:${p.eventId}` : undefined),
-          network,
-          assetA: p.assetA,
-          assetB: p.assetB,
-          pairKey: p.pairKey,
-          source: p.source,
-          poolId: p.poolId ?? null,
-          price: p.price,
-          baseVolume: p.baseVolume,
-          counterVolume: p.counterVolume,
-          ledger: p.ledger,
-          timestamp,
-          observedAt,
-          sourceTime,
-          eventId: p.eventId || synthesizeEventId(network, { ...p, timestamp: p.timestamp }),
-        }
-      }),
-      skipDuplicates: true,
-    })
-    acceptedCount = result.count
-    for (const p of accepted) {
-      price_points_accepted_total.inc({ source: p.source, network })
+type ResolvedPricePoint = PricePointWrite & { eventId: string }
+
+const PRICE_POINT_COLUMNS = 15
+
+/** Prices outside the configured bounds are never offered to the database. */
+export function isPlausiblePrice(price: number): boolean {
+  return Number.isFinite(price)
+    && price >= config.plausibility.minPrice
+    && price <= config.plausibility.maxPrice
+}
+
+export async function upsertPricePoints(
+  points: PricePointWrite[],
+  network: NetworkName
+): Promise<PricePointWriteResult> {
+  const boundsAccepted: PricePointWrite[] = []
+  const quarantined: PricePointWrite[] = []
+  for (const point of points) {
+    if (!isPlausiblePrice(point.price)) {
+      quarantined.push(point)
+      continue
     }
+    boundsAccepted.push(point)
   }
 
-  if (quarantined.length > 0) {
-    if ((prisma as any).quarantinedPricePoint?.createMany) {
-      await (prisma as any).quarantinedPricePoint.createMany({
-        data: quarantined.map(q => ({
+  // Bounds-rejected / non-finite points are dropped before reaching the database
+  // and counted in price_rejected_total rather than written to
+  // quarantined_price_points (whose price and reference_median columns are
+  // non-null Decimal(36, 18)).
+  for (const point of quarantined) {
+    price_rejected_total.inc({
+      pair: point.pairKey, network, venue: point.source, reason: 'out_of_bounds',
+    })
+  }
+
+  let plausible = boundsAccepted
+  if (boundsAccepted.length > 0) {
+    // Fill missing timestamps only on the copy passed to plausibility/quarantine
+    // so synthesizeEventId still hashes the caller's original timestamp slot
+    // (preserving #620 semantics for observedAt-only or timestamp-less rows).
+    const plausibilityInputs = boundsAccepted.map(point => ({
+      ...point,
+      timestamp: point.timestamp ?? point.observedAt ?? new Date(),
+    }))
+    const originalByInput = new Map(plausibilityInputs.map((input, i) => [input, boundsAccepted[i]]))
+
+    const partitioned = await partitionPricePointsByPlausibility(
+      plausibilityInputs as any,
+      network,
+      { prismaClient: prisma }
+    )
+    plausible = partitioned.accepted.map(input => originalByInput.get(input as any) ?? (input as PricePointWrite))
+    if (partitioned.quarantined.length > 0) {
+      quarantined.push(...(partitioned.quarantined as PricePointWrite[]))
+      await prisma.quarantinedPricePoint.createMany({
+        data: partitioned.quarantined.map(q => ({
           network,
           assetA: q.assetA,
           assetB: q.assetB,
@@ -645,17 +685,77 @@ export async function upsertPricePoints(points: {
           quarantinedAt: q.quarantinedAt,
         })),
       })
-    }
-    for (const q of quarantined) {
-      price_points_quarantined_total.inc({ source: q.source, network })
+      for (const q of partitioned.quarantined) {
+        price_points_quarantined_total.inc({ source: q.source, network })
+      }
     }
   }
 
-  return Object.assign(Object(acceptedCount), {
-    count: acceptedCount,
-    acceptedPoints: accepted,
-    quarantinedPoints: quarantined,
+  const accepted: ResolvedPricePoint[] = plausible.map(point => ({
+    ...point,
+    eventId: point.eventId || synthesizeEventId(network, point),
+  }))
+
+  if (accepted.length === 0) return { inserted: [], duplicate: [], quarantined }
+
+  for (const point of accepted) {
+    price_points_accepted_total.inc({ source: point.source, network })
+  }
+
+  const ids = accepted.map(() => randomUUID())
+  const values: unknown[] = []
+  const tuples = accepted.map((point, i) => {
+    const start = i * PRICE_POINT_COLUMNS + 1
+    const observedAt = point.observedAt ?? point.timestamp ?? new Date()
+    const sourceTime = point.sourceTime !== undefined ? point.sourceTime : null
+    const timestamp = point.timestamp ?? observedAt
+    values.push(
+      ids[i],
+      network,
+      point.assetA,
+      point.assetB,
+      point.pairKey,
+      point.source,
+      point.poolId ?? null,
+      point.price,
+      point.baseVolume,
+      point.counterVolume,
+      point.ledger,
+      timestamp,
+      observedAt,
+      sourceTime,
+      point.eventId,
+    )
+    return `($${start}, $${start + 1}, $${start + 2}, $${start + 3}, $${start + 4}, $${start + 5}, $${start + 6}, $${start + 7}, $${start + 8}, $${start + 9}, $${start + 10}, $${start + 11}, $${start + 12}, $${start + 13}, $${start + 14})`
   })
+
+  // One statement keeps the batch atomic: no partial write followed by a
+  // second lookup that could observe a different database state.
+  const result = await pgPool.query<{ id: string }>(
+    `INSERT INTO price_points
+       (id, network, asset_a, asset_b, pair_key, source, pool_id, price, base_volume, counter_volume, ledger, timestamp, observed_at, source_time, event_id)
+     VALUES ${tuples.join(', ')}
+     ON CONFLICT (network, source, event_id) DO NOTHING
+     RETURNING id`,
+    values,
+  )
+
+  const insertedIds = new Set(result.rows.map(row => row.id))
+  const inserted: PricePointWrite[] = []
+  const duplicate: PricePointWrite[] = []
+  accepted.forEach((point, i) => {
+    if (insertedIds.has(ids[i])) inserted.push(point)
+    else duplicate.push(point)
+  })
+
+  for (const point of inserted) {
+    price_points_inserted_total.inc({ source: point.source, network })
+  }
+  for (const point of duplicate) {
+    price_points_duplicate_total.inc({ source: point.source, network })
+  }
+
+  return { inserted, duplicate, quarantined }
 }
 
 /**
