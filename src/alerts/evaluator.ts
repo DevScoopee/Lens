@@ -103,6 +103,36 @@ function isWithinCooldown(
   return Number.isFinite(lastMs) && nowMs - lastMs < cooldownSeconds * 1000
 }
 
+/**
+ * How long to leave a webhook alone after a delivery to it failed.
+ *
+ * A failed delivery re-arms the alert so it is not lost. Without a wait, a dead
+ * or misconfigured endpoint would be claimed and called again on every pass for
+ * as long as the price stayed past the threshold, writing a failure row each
+ * time.
+ */
+export const DELIVERY_RETRY_BACKOFF_MS = 5 * 60_000
+
+/**
+ * How long a claim may sit unresolved before it is treated as abandoned.
+ *
+ * A claim is resolved within about 33 seconds: three attempts of ten seconds
+ * and the waits between them. One still open after this long belongs to a
+ * process that stopped mid-delivery, so the alert is armed again instead of
+ * waiting for the price to leave the band.
+ */
+export const STALE_CLAIM_MS = 90_000
+
+function olderThan(at: Date | string | null | undefined, nowMs: number, ms: number): boolean {
+  if (!at) return false
+  const t = at instanceof Date ? at.getTime() : new Date(at).getTime()
+  return Number.isFinite(t) && nowMs - t > ms
+}
+
+function isBackingOff(lastAttemptAt: Date | string | null | undefined, nowMs: number): boolean {
+  return !!lastAttemptAt && !olderThan(lastAttemptAt, nowMs, DELIVERY_RETRY_BACKOFF_MS)
+}
+
 const pendingDeliveries = new Set<Promise<void>>()
 const inFlightDeliveryIds = new Set<string>()
 
@@ -144,7 +174,8 @@ function dispatchThresholdDelivery(
       if (delivered) {
         await prisma.webhook.update({
           where: { id: wh.id },
-          data: { lastFiredAt: new Date(nowMs) },
+          // Delivered: start the cool-down and clear the open attempt.
+          data: { lastFiredAt: new Date(nowMs), lastAttemptAt: null },
         }).catch(err => {
           // Webhook may have been deleted while delivery was in flight.
           if (err?.code !== 'P2025') throw err
@@ -278,6 +309,16 @@ export async function evaluateAlertsOnce(
 
         if (wh.armed === false) {
           if (isOnFarSideOfBand(wh, currentPrice, { deadBandBps })) {
+            // The price left the band: a fresh crossing, owed a fresh attempt.
+            await prisma.webhook.updateMany({
+              where: { id: wh.id, armed: false },
+              data: { armed: true, lastAttemptAt: null },
+            })
+          } else if (olderThan(wh.lastAttemptAt, nowMs, STALE_CLAIM_MS) && !inFlightDeliveryIds.has(wh.id)) {
+            // Claimed, never delivered, never re-armed: the process that
+            // claimed it stopped mid-delivery. Arm it again so the alert is
+            // not lost. `lastAttemptAt` is kept, so the retry still waits out
+            // the back-off.
             await prisma.webhook.updateMany({
               where: { id: wh.id, armed: false },
               data: { armed: true },
@@ -296,12 +337,15 @@ export async function evaluateAlertsOnce(
           // deferred: disarm without delivering so it won't fire once expired.
           await prisma.webhook.updateMany({
             where: { id: wh.id, armed: true },
-            data: { armed: false },
+            data: { armed: false, lastAttemptAt: null },
           })
           return
         }
 
         if (inFlightDeliveryIds.has(wh.id)) return
+
+        // A delivery to this endpoint failed recently. Stay armed and wait.
+        if (isBackingOff(wh.lastAttemptAt, nowMs)) return
 
         const cutoff = new Date(nowMs - cooldownMs)
         const claimed = await prisma.webhook.updateMany({
@@ -312,7 +356,7 @@ export async function evaluateAlertsOnce(
               ? { OR: [{ lastFiredAt: null }, { lastFiredAt: { lte: cutoff } }] }
               : {}),
           },
-          data: { armed: false },
+          data: { armed: false, lastAttemptAt: new Date(nowMs) },
         })
 
         if (claimed.count !== 1) return

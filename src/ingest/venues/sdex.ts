@@ -147,37 +147,35 @@ export async function writeSdexPricePoints(
   if (points.length === 0) return
 
   const stateId = `sdex:${network}:${pair.pairKey}`
-  const trackerKey = pair.pairKey
+  const { inserted } = await upsertPricePoints(points, network)
 
-  const res = await upsertPricePoints(points, network)
+  // The page was fetched successfully even when every row was a replay. That
+  // is liveness, not new data: only `inserted` rows move counters or events.
   markIngestSuccess('SDEX', network)
-  const acceptedPoints: VenuePricePoint[] = (res && typeof res === 'object' && 'acceptedPoints' in res)
-    ? (res as any).acceptedPoints
-    : points
-
-  if (acceptedPoints.length > 0) {
-    const latest = acceptedPoints[acceptedPoints.length - 1]
-    const { currentPrice } = setLastPrice('SDEX', network, trackerKey, latest.price)
-
-    trades_ingested_total.inc({ pair: pair.pairKey, network }, acceptedPoints.length)
-    const tradeTime = latest.sourceTime ?? latest.observedAt ?? latest.timestamp
-    last_trade_timestamp.set(
-      { pair: pair.pairKey, network },
-      Math.floor(tradeTime.getTime() / 1000)
-    )
-
-    publishPriceUpdate({
-      pair: pair.pairKey,
-      price: currentPrice,
-      ts: (latest.observedAt ?? latest.timestamp).toISOString(),
-      network,
-    })
-
-    // #775: no per-venue alert dispatch — see src/alerts/evaluator.ts.
-  }
 
   await setIndexerCursor(stateId, lastPagingToken, network, finalLedger)
-  log.info({ pair: pair.pairKey, trades: points.length, accepted: acceptedPoints.length }, 'ingested trades')
+  if (inserted.length === 0) return
+
+  const latest = inserted[inserted.length - 1]
+  const trackerKey = pair.pairKey
+  const { currentPrice } = setLastPrice('SDEX', network, trackerKey, latest.price)
+
+  trades_ingested_total.inc({ pair: pair.pairKey, network }, inserted.length)
+  last_trade_timestamp.set(
+    { pair: pair.pairKey, network },
+    Math.floor(
+      (latest.sourceTime ?? latest.observedAt ?? latest.timestamp ?? new Date()).getTime() / 1000
+    )
+  )
+  log.info({ pair: pair.pairKey, trades: inserted.length }, 'ingested trades')
+
+  publishPriceUpdate({
+    pair: pair.pairKey,
+    price: currentPrice,
+    ts: (latest.sourceTime ?? latest.observedAt ?? latest.timestamp ?? new Date()).toISOString(),
+    network,
+  })
+
 }
 
 export async function ingestPair(pair: WatchedPair, network: NetworkName = activeNetwork, signal?: AbortSignal): Promise<void> {
@@ -191,7 +189,7 @@ export async function ingestPair(pair: WatchedPair, network: NetworkName = activ
   // whole: `writeSdexPricePoints` commits the page upsert and the cursor
   // advance together, so a cycle abandoned here skips both — never one
   // without the other. Skipping merely re-reads the same page next cycle;
-  // `upsertPricePoints` uses skipDuplicates, so the replay is idempotent.
+  // `upsertPricePoints` uses `ON CONFLICT DO NOTHING`, so the replay is idempotent.
   if (signal?.aborted) return
 
   await writeSdexPricePoints(derived, pair, network)

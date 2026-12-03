@@ -10,7 +10,7 @@ At startup, `verifyDatabaseSchema()` and `assertSchemaValid()` in `src/db/schema
 
 ## Table Inventory
 
-All 18 tables mapped in `prisma/schema.prisma` (`@@map`) are listed below, grouped by role. Every table except `webhook_delivery_failures` and `api_keys` carries a `network` column (`testnet` or `mainnet`) so queries, caches, and retention jobs isolate networks cleanly.
+All 19 tables mapped in `prisma/schema.prisma` (`@@map`) are listed below, grouped by role. Every table except `webhook_delivery_failures`, `api_keys`, and `admin_credentials` carries a `network` column (`testnet` or `mainnet`) so queries, caches, and retention jobs isolate networks cleanly.
 
 ### Core Time-Series & Ingestion
 

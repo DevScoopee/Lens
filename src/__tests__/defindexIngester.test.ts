@@ -44,7 +44,9 @@ vi.mock('../pairsRegistry', () => ({
 }))
 
 vi.mock('../db', () => ({
-  upsertPricePoints: vi.fn().mockResolvedValue(undefined),
+  upsertPricePoints: vi.fn().mockImplementation((points: any[]) =>
+    Promise.resolve({ inserted: points, duplicate: [], quarantined: [] })
+  ),
   getIndexerState: vi.fn(),
   setIndexerCursor: vi.fn(),
 }))

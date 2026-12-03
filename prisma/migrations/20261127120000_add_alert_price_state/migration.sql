@@ -26,4 +26,8 @@ ALTER TABLE "webhooks"
     ADD COLUMN "asset_a_issuer" TEXT,
     ADD COLUMN "asset_b_issuer" TEXT,
     ADD COLUMN "armed" BOOLEAN,
-    ADD COLUMN "last_fired_at" TIMESTAMP(3);
+    ADD COLUMN "last_fired_at" TIMESTAMP(3),
+    -- When delivery was last attempted and has not yet succeeded. Null once a
+    -- delivery succeeds. It spaces out retries to a failing endpoint, and lets
+    -- an alert that was claimed by a process that then died be picked up again.
+    ADD COLUMN "last_attempt_at" TIMESTAMP(3);

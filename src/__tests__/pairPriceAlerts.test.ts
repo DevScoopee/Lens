@@ -56,7 +56,7 @@ vi.mock('../aggregator/vwap', () => ({
 }))
 
 import { crossesThreshold } from '../alerts/threshold'
-import { evaluateAlertsOnce, flushAlertDeliveries, startAlertEvaluator, stopAlertEvaluator } from '../alerts/evaluator'
+import { DELIVERY_RETRY_BACKOFF_MS, evaluateAlertsOnce, flushAlertDeliveries, startAlertEvaluator, stopAlertEvaluator } from '../alerts/evaluator'
 
 const TESTNET_URL = 'https://testnet.example.com/webhook'
 const MAINNET_URL = 'https://mainnet.example.com/webhook'
@@ -82,6 +82,7 @@ interface MockWebhook {
   secret: string
   armed: boolean | null
   lastFiredAt: Date | null
+  lastAttemptAt: Date | null
   createdAt: Date
 }
 
@@ -99,6 +100,7 @@ function makeWebhook(overrides: Partial<MockWebhook> = {}): MockWebhook {
     secret: 'secret-testnet',
     armed: true,
     lastFiredAt: null,
+    lastAttemptAt: null,
     createdAt: new Date(),
     ...overrides,
   }
@@ -174,6 +176,7 @@ describe('#775 pair-level price alerts', () => {
 
       if ('armed' in data) wh.armed = data.armed
       if ('lastFiredAt' in data) wh.lastFiredAt = data.lastFiredAt
+      if ('lastAttemptAt' in data) wh.lastAttemptAt = data.lastAttemptAt
       return { count: 1 }
     })
 
@@ -385,16 +388,26 @@ describe('#775 pair-level price alerts', () => {
       expect(webhooks[0].armed).toBe(true)
       expect(webhooks[0].lastFiredAt).toBeNull()
 
-      // 2. Next pass while price is STILL above threshold (0.11) retries and succeeds
-      // without needing the price to leave the band first.
+      // 2a. The very next pass, price STILL above threshold: the alert stays
+      // armed but the failing endpoint is not called again yet.
       global.fetch = vi.fn().mockResolvedValue({ ok: true, status: 200 } as Response)
       vi.advanceTimersByTime(15_000)
+      aggregateReturns(0.11)
+      await evaluateAlertsOnce('testnet')
+      await flushAlertDeliveries()
+      expect(global.fetch).toHaveBeenCalledTimes(0)
+      expect(webhooks[0].armed).toBe(true)
+
+      // 2b. Once the back-off has passed it retries and succeeds, without the
+      // price having to leave the band first.
+      vi.advanceTimersByTime(DELIVERY_RETRY_BACKOFF_MS)
       aggregateReturns(0.11)
       await evaluateAlertsOnce('testnet')
       await flushAlertDeliveries()
       expect(global.fetch).toHaveBeenCalledTimes(1)
       expect(webhooks[0].armed).toBe(false)
       expect(webhooks[0].lastFiredAt).not.toBeNull()
+      expect(webhooks[0].lastAttemptAt).toBeNull()
 
       // 3. Second real crossing inside 300s (at +100s) is DROPPED (disarmed without delivery).
       vi.advanceTimersByTime(50_000)
@@ -423,6 +436,79 @@ describe('#775 pair-level price alerts', () => {
       await evaluateAlertsOnce('testnet')
       await flushAlertDeliveries()
       expect(global.fetch).toHaveBeenCalledTimes(2)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('does not call a dead endpoint on every pass while the price stays past the threshold', async () => {
+    vi.useFakeTimers()
+    try {
+      vi.setSystemTime(new Date('2026-12-01T12:00:00.000Z'))
+      webhooks = [makeWebhook({ threshold: 0.1, armed: true })]
+      primePriceState('testnet', 'XLM-USD', '0.08')
+      global.fetch = vi.fn().mockResolvedValue({ ok: false, status: 404 } as Response)
+
+      // Twenty passes, fifteen seconds apart: five minutes with the price
+      // sitting past the threshold and the endpoint refusing every call.
+      for (let pass = 0; pass < 20; pass++) {
+        aggregateReturns(0.11)
+        await evaluateAlertsOnce('testnet')
+        await flushAlertDeliveries()
+        vi.advanceTimersByTime(15_000)
+      }
+
+      // One attempt, not twenty. The alert is still armed, so it is not lost.
+      expect(global.fetch).toHaveBeenCalledTimes(1)
+      expect(mocks.prisma.webhookDeliveryFailure.create).toHaveBeenCalledTimes(1)
+      expect(webhooks[0].armed).toBe(true)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('picks up an alert whose claim was abandoned by a process that stopped mid-delivery', async () => {
+    vi.useFakeTimers()
+    try {
+      const now = new Date('2026-12-01T12:00:00.000Z')
+      vi.setSystemTime(now)
+      // Claimed six minutes ago, never delivered, never re-armed.
+      webhooks = [
+        makeWebhook({ threshold: 0.1, armed: false, lastAttemptAt: new Date(now.getTime() - 6 * 60_000) }),
+      ]
+      primePriceState('testnet', 'XLM-USD', '0.11')
+      aggregateReturns(0.11)
+
+      await evaluateAlertsOnce('testnet')
+      expect(webhooks[0].armed).toBe(true)
+      expect(global.fetch).not.toHaveBeenCalled()
+
+      vi.advanceTimersByTime(15_000)
+      aggregateReturns(0.11)
+      await evaluateAlertsOnce('testnet')
+      await flushAlertDeliveries()
+      expect(global.fetch).toHaveBeenCalledTimes(1)
+      expect(webhooks[0].lastFiredAt).not.toBeNull()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('leaves a claim alone while its delivery could still be in progress', async () => {
+    vi.useFakeTimers()
+    try {
+      const now = new Date('2026-12-01T12:00:00.000Z')
+      vi.setSystemTime(now)
+      // Claimed ten seconds ago by another instance: still inside one delivery.
+      webhooks = [makeWebhook({ threshold: 0.1, armed: false, lastAttemptAt: new Date(now.getTime() - 10_000) })]
+      primePriceState('testnet', 'XLM-USD', '0.11')
+      aggregateReturns(0.11)
+
+      await evaluateAlertsOnce('testnet')
+      await flushAlertDeliveries()
+
+      expect(webhooks[0].armed).toBe(false)
+      expect(global.fetch).not.toHaveBeenCalled()
     } finally {
       vi.useRealTimers()
     }

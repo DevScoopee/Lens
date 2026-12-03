@@ -10,7 +10,11 @@
 
 // ── Mocks ───────────────────────────────────────────────────────────────────
 vi.mock('../db', () => ({
-  upsertPricePoints: vi.fn().mockResolvedValue(undefined),
+  upsertPricePoints: vi.fn().mockImplementation((points: any[]) => ({
+    inserted: points,
+    duplicate: [],
+    quarantined: [],
+  })),
 }))
 
 const mockLogger = vi.hoisted(() => ({
@@ -30,8 +34,10 @@ vi.mock('../webhookDispatcher', () => ({
   dispatchPriceUpdate: vi.fn().mockResolvedValue(undefined),
 }))
 
-// We mock fetchPoolReserves and fetchPoolsFromFactory at module level so
-// ingestPool / ingestPair tests can control RPC responses without a live node.
+vi.mock('../events', () => ({
+  publishPriceUpdate: vi.fn(),
+}))
+
 vi.mock('../ingest/venues/soroswap', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../ingest/venues/soroswap')>()
   return {
@@ -63,6 +69,7 @@ import {
 import { fetchOk, fetchFailed } from '../ingest/fetchResult'
 import { upsertPricePoints } from '../db'
 import { dispatchPriceUpdate } from '../webhookDispatcher'
+import { publishPriceUpdate } from '../events'
 import { price_rejected_total } from '../metrics'
 
 // ── Fixtures ─────────────────────────────────────────────────────────────────
@@ -180,13 +187,11 @@ describe('ingestPool', () => {
     // rejects, ingestPool bails early, dispatchPriceUpdate is never called),
     // so re-establish the default resolution every time.
     vi.clearAllMocks()
-    ;(upsertPricePoints as ReturnType<typeof vi.fn>).mockResolvedValue(undefined)
-    // clearAllMocks resets call history but not implementations, so restore the
-    // default resolved behavior each test starts from. Without this, a prior
-    // test's mockRejectedValue could survive into the next one under shuffled
-    // ordering.
-    ;(upsertPricePoints as ReturnType<typeof vi.fn>).mockResolvedValue(undefined)
-    ;(dispatchPriceUpdate as ReturnType<typeof vi.fn>).mockResolvedValue(undefined)
+    ;(upsertPricePoints as ReturnType<typeof vi.fn>).mockImplementation((points: any[]) => ({
+      inserted: points,
+      duplicate: [],
+      quarantined: [],
+    }))
   })
 
   it('stores a price point when reserves are non-zero', async () => {
@@ -211,6 +216,27 @@ describe('ingestPool', () => {
     // two pools of the pair sat on either side of the threshold. The pair-level
     // evaluator (src/alerts/evaluator.ts) owns that decision now.
     expect(dispatchPriceUpdate).not.toHaveBeenCalled()
+  })
+
+  it('publishes one update for an unchanged pool polled ten times', async () => {
+    const mockFetch = vi.fn().mockResolvedValue([10_000_000n, 2_000_000n])
+
+    await ingestPool(mockPoolEntry, mockPair as any, mockFetch, 'mainnet', fetchTokenDecimals)
+    expect(publishPriceUpdate).toHaveBeenCalledTimes(1)
+
+    // The same reserve state re-derives the same identity, so every later poll
+    // is a duplicate. None of them may look like a fresh price observation.
+    ;(upsertPricePoints as ReturnType<typeof vi.fn>).mockImplementation((points: any[]) => ({
+      inserted: [],
+      duplicate: points,
+      quarantined: [],
+    }))
+    for (let poll = 0; poll < 9; poll++) {
+      await ingestPool(mockPoolEntry, mockPair as any, mockFetch, 'mainnet', fetchTokenDecimals)
+    }
+
+    expect(publishPriceUpdate).toHaveBeenCalledTimes(1)
+    expect(dispatchPriceUpdate).not.toHaveBeenCalled() // #775: alerts are evaluated per pair, not per venue write
   })
 
   it('skips price storage when pool is empty (zero reserves)', async () => {
